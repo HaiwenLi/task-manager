@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { renameWithRetry } from "./replace.js";
 import { controlDir } from "./watch-lock.js";
 
-/** A signal the operator sends the controller's process. */
-export type StopSignal = "SIGINT" | "SIGTERM";
+/** A signal the operator sends the controller's process. `SIGBREAK` is Windows' Ctrl-Break. */
+export type StopSignal = "SIGINT" | "SIGTERM" | "SIGBREAK";
 
 /** How an interrupt reached the controller: a request on the board, or a signal. */
 export type StopSource = "file" | StopSignal;
@@ -77,17 +77,18 @@ export type StopNowOptions = {
 };
 
 /**
- * Subscribe to the real process's SIGINT and SIGTERM. One listener per signal;
- * the returned function removes both again.
+ * Subscribe to the real process's signals: SIGINT and SIGTERM everywhere, and
+ * SIGBREAK on Windows, where Ctrl-Break is the native interrupt and a SIGTERM
+ * handler never fires. One listener per signal; the returned function removes
+ * exactly the signals this platform subscribed.
  */
-export function processSignalSource(): SignalSource {
+export function processSignalSource(platform: NodeJS.Platform = process.platform): SignalSource {
+  const signals: StopSignal[] = platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK"] : ["SIGINT", "SIGTERM"];
   return {
     subscribe(listener) {
-      process.on("SIGINT", listener);
-      process.on("SIGTERM", listener);
+      for (const signal of signals) process.on(signal, listener);
       return () => {
-        process.off("SIGINT", listener);
-        process.off("SIGTERM", listener);
+        for (const signal of signals) process.off(signal, listener);
       };
     },
   };

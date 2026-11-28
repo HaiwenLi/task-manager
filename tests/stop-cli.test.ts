@@ -183,6 +183,19 @@ it("SIGTERM on watch exits 143", async () => {
   expect((await store.get("a")).status).toBe("open");
 }, 10_000);
 
+it("SIGBREAK (Ctrl-Break on Windows) on run exits 149", async () => {
+  await seedTaskFile(tasks, task("a"));
+  const agent = hangingWorker(1);
+  const signals = manualSignals();
+  const lines: string[] = [];
+  const running = runCli(["run", "--config", configPath], { adapter: agent, acceptance: passAcceptance, signals, log: (line) => lines.push(line), err: (line) => lines.push(line) });
+  await agent.started;
+  signals.fire("SIGBREAK");
+  expect(await running).toBe(149);
+  expect(await store.get("a")).toMatchObject({ status: "open", retries: 0 });
+  expect(lines.join("\n")).toContain("SIGBREAK received: running work is interrupted; nothing new is claimed");
+}, 10_000);
+
 it("SIGINT on an idle watch exits 130 at once and leaves the stop request", async () => {
   const signals = manualSignals();
   const { listeners, watchFs } = createWatchEventSeam();

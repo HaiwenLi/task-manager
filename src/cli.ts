@@ -264,7 +264,7 @@ class UsageError extends Error {}
 export const EXIT_OUTAGE = 3;
 
 /** Exit code of a controller that was stopped: the signal's own number, or 0 for a request from the board; 1 outranks both when an interrupted attempt is uncertain. */
-export const SIGNAL_EXIT_CODES: Readonly<Record<StopSignal, number>> = { SIGINT: 130, SIGTERM: 143 };
+export const SIGNAL_EXIT_CODES: Readonly<Record<StopSignal, number>> = { SIGINT: 130, SIGTERM: 143, SIGBREAK: 149 };
 
 const USAGE = [
   "usage:",

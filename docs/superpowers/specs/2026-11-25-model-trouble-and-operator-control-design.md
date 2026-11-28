@@ -385,12 +385,12 @@ answer is the output of `taskctl status --stuck`.
     completes as `done`. *(Not fully built: the render check is outside the contract today — §18,
     P14.)*
 - *New.* `SIGINT` on `run` and `watch` does what `stop --now` does. On Windows the controller also
-  subscribes `SIGBREAK` (Ctrl-Break); `SIGTERM` is subscribed too, but a Windows `SIGTERM` handler
-  does not fire, so it is a no-op there. *(SIGBREAK is not subscribed yet — §18, P13.)* Closing the
-  terminal window and `taskkill` deliver no signal at all: the attempt record stays `active`, the task
-  stays `running` until the lock TTL (10 minutes, `src/claim.ts`) and the next takeover blocks it
-  as "interrupted execution requires operator reconciliation". That path is not a stop, and §13
-  does not test it.
+  subscribes `SIGBREAK` (Ctrl-Break, exit code 149); `SIGTERM` is subscribed too, but a Windows
+  `SIGTERM` handler does not fire, so it is a no-op there (`processSignalSource`, `src/stop.ts`).
+  Closing the terminal window and `taskkill` deliver no signal at all: the attempt record stays
+  `active`, the task stays `running` until the lock TTL (10 minutes, `src/claim.ts`) and the next
+  takeover blocks it as "interrupted execution requires operator reconciliation". That path is not a
+  stop, and §13 does not test it.
 - A batch turn (several tasks in one session) is interrupted the same way.
 - *Call.* Two short waits are not interrupted: the budget guard's read of the model catalogue and the
   memory recall. Neither is work on a task. The catalogue read is bounded at 30 000 ms
@@ -530,7 +530,8 @@ One per item of §14:
 - part 1b, the guard's direct sessions: the clarify session and the split planner are judged before
   their session starts, and `add --quick` is not judged.
 - part 2: a confirmed cancel settles the attempt as stopped and leaves the task runnable; an
-  unconfirmed one is `uncertain`; every operation outside the stop contract is bounded.
+  unconfirmed one is `uncertain`; every operation outside the stop contract is bounded; on Windows a
+  Ctrl-Break (SIGBREAK) is the same stop and exits 149.
 - part 3: a rework turn is pointed at `rework.md` and the document carries the verdict; a carried
   document keeps its time; a lifecycle verdict writes no document.
 - part 4: a lane without a terminal cannot be `quick` or `simple`, and the recorded source is `flag`,
@@ -543,13 +544,13 @@ One per item of §14:
 - Offline gates: `npm test`, `npm run typecheck` (type-checks `tsconfig.test.json`), `npx tsc
   --noEmit` (type-checks `tsconfig.json`), `git diff --check`, and `scripts/smoke.ps1`,
   `scripts/live-stop.ps1` and `scripts/live-phase2.ps1` in their offline modes.
-- Live, each under the owner's authorization: a real cancellation through `stop --now` and through
-  Ctrl-C; a real worker reading `rework.md`; a real refusal, which no test has ever produced on the
-  real backend — an invalid model costs no quota. Since the budget guard was added, an invalid model
-  has an unknown cost: the guard refuses the task before any session starts, and the provider is
-  never asked. For this check the owner names the invalid model in `allowedModels`, or its provider
-  in `allowedProviders`, and `taskctl models` shows the model allowed before the live check runs
-  (ADR-0012).
+- Live, each under the owner's authorization: a real cancellation through `stop --now`, through
+  Ctrl-C, and on Windows through Ctrl-Break (SIGBREAK); a real worker reading `rework.md`; a real
+  refusal, which no test has ever produced on the real backend — an invalid model costs no quota.
+  Since the budget guard was added, an invalid model has an unknown cost: the guard refuses the task
+  before any session starts, and the provider is never asked. For this check the owner names the
+  invalid model in `allowedModels`, or its provider in `allowedProviders`, and `taskctl models` shows
+  the model allowed before the live check runs (ADR-0012).
 
 ## 14. Order of work
 
@@ -713,17 +714,18 @@ hold, and what the review removed was claims it could not carry.
 | P10 | A deferred `run --batch` does not exit 0 as if it had finished; the distinct code is an open decision. | §6 |
 | P11 | Editing the chain clears the deferral windows of the tasks whose chain changed. | §7 |
 | P12 | `stop --now --task <id>`: the motivation is per-task, the control is board-wide. | §9 |
-| P13 | Subscribe `SIGBREAK` on win32; state that window close and `taskkill` fall to the lock-TTL reconcile path. | §9 |
 | P14 | Bring the render check inside the stop contract (the two bounded waits already are). | §9 |
 | P15 | One channel to the worker: the rework note keeps its status line and stops carrying the verdict beside `rework.md`. | §11 |
 | P19 | The cooldown/lease redesign the TRIZ lens asked for: per-(task, stage, model) refusal history, and a board-level epoch-fenced probe lease so one task's refusal cannot suppress an independent task's probe. Not in this round; the scoped evidence rule above removes the false verdict it was aimed at. | §4.2, §6 |
 
-**Landed since the review.** The P16–P18 lane work and the model-trouble items above, on 2026-11-29:
-P4 (an acceptance anywhere is read before an outage), P2 (`run` refuses beside a live watch lock),
-P3 (the round count is anchored to the persisted record), P16 (a lane flag without a terminal may
-only be `complex`, and the record carries the true source), P17 (`taskctl lanes` is gone; the example
-log is the only store), and P18 (a split child inherits the parent's lane and the split path records
-an example). The markers in §4.2, §6 and §12 are removed, and §13 carries the regressions.
+**Landed since the review.** The P16–P18 lane work, the model-trouble items above, and the Windows
+interrupt, on 2026-11-29: P4 (an acceptance anywhere is read before an outage), P2 (`run` refuses
+beside a live watch lock), P3 (the round count is anchored to the persisted record), P13 (SIGBREAK is
+subscribed on Windows; window close and `taskkill` stay on the lock-TTL reconcile path), P16 (a lane
+flag without a terminal may only be `complex`, and the record carries the true source), P17
+(`taskctl lanes` is gone; the example log is the only store), and P18 (a split child inherits the
+parent's lane and the split path records an example). The markers in §4.2, §6, §9 and §12 are
+removed, and §13 carries the regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

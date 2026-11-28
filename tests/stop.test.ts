@@ -165,14 +165,26 @@ it("close unsubscribes from signals and awaits what a signal started", async () 
   expect(stop.source()).toBe("SIGINT");
 });
 
-it("processSignalSource subscribes to SIGINT and SIGTERM on the process and unsubscribes again", () => {
-  const source = processSignalSource();
-  const count = () => process.listenerCount("SIGINT") + process.listenerCount("SIGTERM");
-  const before = count();
-  const unsubscribe = source.subscribe(() => {});
-  expect(count()).toBe(before + 2);
-  unsubscribe();
-  expect(count()).toBe(before);
+it("processSignalSource subscribes SIGINT and SIGTERM everywhere, SIGBREAK on Windows too, and removes exactly what it added", () => {
+  const count = (signal: NodeJS.Signals): number => process.listenerCount(signal);
+  const before = { int: count("SIGINT"), term: count("SIGTERM"), brk: count("SIGBREAK") };
+
+  const windows = processSignalSource("win32");
+  const stopWindows = windows.subscribe(() => {});
+  expect(count("SIGINT")).toBe(before.int + 1);
+  expect(count("SIGTERM")).toBe(before.term + 1);
+  expect(count("SIGBREAK")).toBe(before.brk + 1);
+  stopWindows();
+  expect(count("SIGINT")).toBe(before.int);
+  expect(count("SIGTERM")).toBe(before.term);
+  expect(count("SIGBREAK")).toBe(before.brk);
+
+  // SIGBREAK is a Windows signal; elsewhere subscribing to it would be a lie.
+  const unix = processSignalSource("linux");
+  const stopUnix = unix.subscribe(() => {});
+  expect(count("SIGBREAK")).toBe(before.brk);
+  stopUnix();
+  expect(count("SIGINT")).toBe(before.int);
 });
 
 it("readStopNowRequest answers null when nothing was written", async () => {
