@@ -5,7 +5,12 @@ import { join } from "node:path";
 
 vi.mock("../src/render.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/render.js")>();
-  return { ...actual, checkRender: vi.fn() };
+  const { executionOf } = await import("./helpers/render-fixture.js");
+  const checkRender = vi.fn();
+  // The worker starts the check as an execution; a suite that controls the
+  // check's result mocks `checkRender` and gets that result wrapped.
+  const startRender = vi.fn((...args: Parameters<typeof actual.startRender>) => executionOf(checkRender(...args)));
+  return { ...actual, checkRender, startRender };
 });
 
 vi.mock("../src/runtime.js", async (importOriginal) => {
@@ -25,7 +30,8 @@ vi.mock("../src/runtime.js", async (importOriginal) => {
 
 let stopWhenRenderRecorded: (() => void) | undefined;
 
-import { checkRender, type RenderCheck } from "../src/render.js";
+import { checkRender, startRender, type RenderCheck } from "../src/render.js";
+import { executionOf } from "./helpers/render-fixture.js";
 import { readAttempt, readRuntime } from "../src/runtime.js";
 import { readJournal } from "../src/journal.js";
 import { latestNote } from "../src/handoff.js";
@@ -97,14 +103,13 @@ describe("escalated render verification", () => {
   });
 });
 
-it("a stop during the render check waits for the check, judges nothing, and returns the task to open", async () => {
+it("a stop during the render check cancels it, judges nothing, and returns the task to open", async () => {
   const task = buildTaskFile({ id: "a", status: "open", verify: "render", renderTargets: ["index.html"], criteria: ["C1 page works"], execution: "continuous", complexity: "simple" });
   await writeFile(join(tasks, "a.md"), serializeTaskFile(task), "utf8");
-  let finish!: (check: RenderCheck) => void;
-  let checkEnded = false;
-  vi.mocked(checkRender).mockReturnValue(new Promise<RenderCheck>((resolve) => {
-    finish = (check) => { checkEnded = true; resolve(check); };
-  }));
+  let rejectCheck!: (err: Error) => void;
+  const running = new Promise<RenderCheck>((_, reject) => { rejectCheck = reject; });
+  const cancel = vi.fn(async () => { rejectCheck(new Error("browser killed")); return true; });
+  vi.mocked(startRender).mockReturnValueOnce(executionOf(running, cancel));
   const store = new TaskStore(tasks);
   const cfg: WorkerConfig = { tasksDir: tasks, workdir: work, agent: "fixture", contextThreshold: 0.8, retryLimit: 1, lockTtlMs: 5_000, heartbeatMs: 50 };
   const stop = manualStopNow();
@@ -113,26 +118,42 @@ it("a stop during the render check waits for the check, judges nothing, and retu
     store, stop, onEvent: (event) => events.push(event),
     adapter: { prompt: async (args) => { await markDoneTask(args.text, tasks); return { sessionId: "s", exitCode: 0, text: "done" }; }, contextUsage: async () => 0, contextLimit: async () => 100 },
   }, await store.get("a"), "w1");
-  try {
-    await vi.waitFor(() => expect(checkRender).toHaveBeenCalledOnce());
-    stop.trigger("file");
-    // The wait is visible at once …
-    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ type: "stop-requested", taskId: "a" })));
-    // … and the check is not abandoned: the attempt is still open until the check ends.
-    expect(await Promise.race([outcome.then(() => "settled"), new Promise((resolve) => setTimeout(() => resolve("still running"), 150))])).toBe("still running");
-  } finally {
-    // The attempt only settles once the check ends, so end it here too: a
-    // failure above would otherwise leave the attempt (and its heartbeat)
-    // running over a directory the afterEach is about to remove.
-    finish?.({ ok: false, browser: "fake", at: new Date().toISOString(),
-      views: [{ target: join(work, "index.html"), viewport: "1440x900", ok: false, problems: ["blank"], screenshot: "shot.png", measurements: { scrollWidth: 100, clientWidth: 100, textLength: 0, images: 0, brokenImages: 0 } }] });
-    expect(checkEnded).toBe(true);
-    await Promise.race([outcome.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 5_000))]);
-  }
+
+  await vi.waitFor(() => expect(startRender).toHaveBeenCalledOnce());
+  stop.trigger("file");
+
+  // The check is a cancellable execution now: the stop kills the browser and
+  // confirms it, and the attempt settles at once instead of waiting for a
+  // verdict it may no longer trust (design §9, P14).
   expect(await outcome).toBe("stopped");
+  expect(cancel).toHaveBeenCalledOnce();
   expect(await store.get("a")).toMatchObject({ status: "open", retries: 0 });
   expect(await readRuntime(tasks, "a", "render.json")).toBeNull();
   expect(await readAttempt(tasks, "a")).toMatchObject({ phase: "settled", operation: "render check", reason: "stopped by operator" });
+  expect(events.some((event) => event.type === "stop-requested")).toBe(false);
+}, 10_000);
+
+it("a render check whose cancellation cannot be confirmed leaves the attempt uncertain", async () => {
+  const task = buildTaskFile({ id: "a", status: "open", verify: "render", renderTargets: ["index.html"], criteria: ["C1 page works"], execution: "continuous", complexity: "simple" });
+  await writeFile(join(tasks, "a.md"), serializeTaskFile(task), "utf8");
+  const running = new Promise<RenderCheck>(() => {});
+  vi.mocked(startRender).mockReturnValueOnce(executionOf(running, async () => false));
+  const store = new TaskStore(tasks);
+  const cfg: WorkerConfig = { tasksDir: tasks, workdir: work, agent: "fixture", contextThreshold: 0.8, retryLimit: 1, lockTtlMs: 5_000, heartbeatMs: 50 };
+  const stop = manualStopNow();
+  const events: WorkerEvent[] = [];
+  const outcome = runTask(cfg, {
+    store, stop, onEvent: (event) => events.push(event),
+    adapter: { prompt: async (args) => { await markDoneTask(args.text, tasks); return { sessionId: "s", exitCode: 0, text: "done" }; }, contextUsage: async () => 0, contextLimit: async () => 100 },
+  }, await store.get("a"), "w1");
+
+  await vi.waitFor(() => expect(startRender).toHaveBeenCalledOnce());
+  stop.trigger("file");
+
+  expect(await outcome).toBe("blocked");
+  expect((await readAttempt(tasks, "a"))?.phase).toBe("uncertain");
+  expect(events.some((event) => event.type === "stop-unconfirmed")).toBe(true);
+  expect(await store.get("a")).toMatchObject({ status: "blocked" });
 }, 10_000);
 
 it("two render failures in a row spend two retries, then block, and both are journaled", async () => {

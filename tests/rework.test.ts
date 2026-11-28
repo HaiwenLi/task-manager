@@ -1,6 +1,9 @@
 vi.mock("../src/render.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/render.js")>();
-  return { ...actual, checkRender: vi.fn() };
+  const { executionOf } = await import("./helpers/render-fixture.js");
+  const checkRender = vi.fn();
+  const startRender = vi.fn((...args: Parameters<typeof actual.startRender>) => executionOf(checkRender(...args)));
+  return { ...actual, checkRender, startRender };
 });
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";

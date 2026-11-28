@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
+import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { processExecution, type Execution } from "./execution.js";
 
 /**
  * Render a page in headless Chrome and report what a reader would actually see.
@@ -204,33 +205,55 @@ export type CheckOptions = {
  * that never happened must not read as a pass.
  */
 export async function checkRender(options: CheckOptions): Promise<RenderCheck> {
+  return startRender(options).result;
+}
+
+/**
+ * Start the render check as an interruptible execution: the browser is the
+ * process the stop cancels. Killing it is confirmed through the process tree,
+ * exactly as an acceptance gate or a turn is (`processExecution`,
+ * `src/execution.ts`); nothing the check was about to judge is ever judged.
+ */
+export function startRender(options: CheckOptions): Execution<RenderCheck> {
   const browser = findBrowser(options.chromeBin);
   const viewports = (options.viewports && options.viewports.length > 0 ? options.viewports : DEFAULT_VIEWPORTS).map((spec) => ({
     spec,
     size: parseViewport(spec),
   }));
   const timeoutMs = options.timeoutMs ?? 30_000;
-  await mkdir(options.evidenceDir, { recursive: true });
-  const profile = await mkdtemp(join(tmpdir(), "taskctl-render-"));
-  let child: ChildProcess | undefined;
+  mkdirSync(options.evidenceDir, { recursive: true });
+  const profile = mkdtempSync(join(tmpdir(), "taskctl-render-"));
+  const child = spawn(browser, [
+    "--headless=new",
+    "--disable-gpu",
+    "--hide-scrollbars",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profile}`,
+    "about:blank",
+  ], { stdio: "ignore" });
+  return processExecution(child, runRenderCheck({ options, browser, viewports, timeoutMs, profile, child }));
+}
+
+async function runRenderCheck(args: {
+  options: CheckOptions;
+  browser: string;
+  viewports: Array<{ spec: string; size: Viewport }>;
+  timeoutMs: number;
+  profile: string;
+  child: ChildProcess;
+}): Promise<RenderCheck> {
+  const { options, browser, viewports, timeoutMs, profile } = args;
+  const child = args.child;
   let cdp: Cdp | undefined;
   try {
-    child = spawn(browser, [
-      "--headless=new",
-      "--disable-gpu",
-      "--hide-scrollbars",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-extensions",
-      "--remote-debugging-port=0",
-      `--user-data-dir=${profile}`,
-      "about:blank",
-    ], { stdio: "ignore" });
     // A browser that exits on launch is a failure, not a slow page. The extra
     // catch keeps a normal shutdown at the end from surfacing as an unhandled
     // rejection once nothing is racing it any more.
     const exited = new Promise<never>((_, reject) => {
-      child!.once("exit", (code) => reject(new RenderUnavailableError(`browser exited during startup (code ${code ?? "null"})`)));
+      child.once("exit", (code) => reject(new RenderUnavailableError(`browser exited during startup (code ${code ?? "null"})`)));
     });
     exited.catch(() => undefined);
     const port = await Promise.race([readDevToolsPort(profile, timeoutMs), exited]);
@@ -282,9 +305,24 @@ export async function checkRender(options: CheckOptions): Promise<RenderCheck> {
     return { ok: views.every((view) => view.ok), browser, at: new Date().toISOString(), views };
   } finally {
     cdp?.close();
-    child?.kill();
+    child.kill();
+    // A check is done only when its browser is gone: `processExecution` reads
+    // the child's own close, and a promise resolved a moment early would look
+    // like an execution still running (and be judged uncertain). Bounded, so a
+    // browser that ignores the kill cannot hang the check.
+    await gone(child);
     await rm(profile, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+/** Wait for the browser's close after the kill, for at most two seconds. */
+function gone(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, 2_000);
+    timer.unref();
+    child.once("close", () => { clearTimeout(timer); resolve(); });
+  });
 }
 
 /** One sentence per failed view, for a journal line or a block reason. */

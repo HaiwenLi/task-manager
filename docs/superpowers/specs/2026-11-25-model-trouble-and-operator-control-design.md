@@ -382,8 +382,8 @@ answer is the output of `taskctl status --stuck`.
     with a kill the backend confirms. Nothing interrupted is judged. A step whose result was already
     recorded keeps that outcome: the stop can land while that result is written, so the attempt may
     spend a retry or a review round, and an attempt whose render acceptance had just passed
-    completes as `done`. *(Not fully built: the render check is outside the contract today — §18,
-    P14.)*
+    completes as `done`. The render check is now cancellable like a gate: a stop kills the browser
+    and confirms its process tree (`startRender`, `src/render.ts`).
 - *New.* `SIGINT` on `run` and `watch` does what `stop --now` does. On Windows the controller also
   subscribes `SIGBREAK` (Ctrl-Break, exit code 149); `SIGTERM` is subscribed too, but a Windows
   `SIGTERM` handler does not fire, so it is a no-op there (`processSignalSource`, `src/stop.ts`).
@@ -410,7 +410,9 @@ answer is the output of `taskctl status --stuck`.
   are never evidence on their own. This was fixed on 2026-11-25 (`d8672d9`) and completed on a busy
   machine on 2026-11-27 (`e637b29`), and the live check interrupted a real gate with it. A gate that
   was cut is not judged: the task returns to `open` and the gate runs again with the task. The render
-  check is not a cancellable execution: a stop ends the wait, not the check (`src/worker.ts`).
+  check is a cancellable execution on the same terms: the stop kills the browser's process tree and
+  confirms it, and a check whose cancellation cannot be confirmed leaves the attempt `uncertain`
+  (`startRender`, `src/worker.ts`).
 - The worker gets no stop input of its own.
 - *Call.* When several of the events of §6, §7 and this section fall in one run, the most serious
   decides the exit code: an unconfirmed stop (1: an execution is `uncertain` and needs reconciliation),
@@ -530,8 +532,9 @@ One per item of §14:
 - part 1b, the guard's direct sessions: the clarify session and the split planner are judged before
   their session starts, and `add --quick` is not judged.
 - part 2: a confirmed cancel settles the attempt as stopped and leaves the task runnable; an
-  unconfirmed one is `uncertain`; every operation outside the stop contract is bounded; on Windows a
-  Ctrl-Break (SIGBREAK) is the same stop and exits 149.
+  unconfirmed one is `uncertain`; every operation outside the stop contract is bounded; the render
+  check is cancelled and confirmed like a gate; on Windows a Ctrl-Break (SIGBREAK) is the same stop
+  and exits 149.
 - part 3: a rework turn is pointed at `rework.md` and the document carries the verdict; a carried
   document keeps its time; a lifecycle verdict writes no document.
 - part 4: a lane without a terminal cannot be `quick` or `simple`, and the recorded source is `flag`,
@@ -558,8 +561,7 @@ One per item of §14:
    of the same machinery (§16, first decision).
    1b. The guard's judgement of the `taskctl add` clarify session and the `taskctl split` planner
    (§16, second decision).
-2. Stop (§9), including bringing the render check, which is not cancellable today, inside the stop
-   contract.
+2. Stop (§9), including the render check inside the stop contract.
 3. Escalation feedback (§11).
 4. The lane (§12).
 
@@ -714,18 +716,18 @@ hold, and what the review removed was claims it could not carry.
 | P10 | A deferred `run --batch` does not exit 0 as if it had finished; the distinct code is an open decision. | §6 |
 | P11 | Editing the chain clears the deferral windows of the tasks whose chain changed. | §7 |
 | P12 | `stop --now --task <id>`: the motivation is per-task, the control is board-wide. | §9 |
-| P14 | Bring the render check inside the stop contract (the two bounded waits already are). | §9 |
 | P15 | One channel to the worker: the rework note keeps its status line and stops carrying the verdict beside `rework.md`. | §11 |
 | P19 | The cooldown/lease redesign the TRIZ lens asked for: per-(task, stage, model) refusal history, and a board-level epoch-fenced probe lease so one task's refusal cannot suppress an independent task's probe. Not in this round; the scoped evidence rule above removes the false verdict it was aimed at. | §4.2, §6 |
 
 **Landed since the review.** The P16–P18 lane work, the model-trouble items above, and the Windows
 interrupt, on 2026-11-29: P4 (an acceptance anywhere is read before an outage), P2 (`run` refuses
 beside a live watch lock), P3 (the round count is anchored to the persisted record), P13 (SIGBREAK is
-subscribed on Windows; window close and `taskkill` stay on the lock-TTL reconcile path), P16 (a lane
-flag without a terminal may only be `complex`, and the record carries the true source), P17
-(`taskctl lanes` is gone; the example log is the only store), and P18 (a split child inherits the
-parent's lane and the split path records an example). The markers in §4.2, §6, §9 and §12 are
-removed, and §13 carries the regressions.
+subscribed on Windows; window close and `taskkill` stay on the lock-TTL reconcile path), P14 (the
+render check is a cancellable, confirmed execution like a gate), P16 (a lane flag without a terminal
+may only be `complex`, and the record carries the true source), P17 (`taskctl lanes` is gone; the
+example log is the only store), and P18 (a split child inherits the parent's lane and the split path
+records an example). The markers in §4.2, §6, §9 and §12 are removed, and §13 carries the
+regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

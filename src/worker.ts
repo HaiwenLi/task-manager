@@ -29,7 +29,7 @@ import { classifyDispatchFailure, quotaBackoffMs } from "./dispatch.js";
 import { failureFingerprint } from "./fingerprint.js";
 import { startReview, type CriterionResult, type ReviewEvidence, type ReviewResult } from "./review.js";
 import { collectChangeEvidence } from "./changes.js";
-import { checkRender, describeFailures, RenderUnavailableError, type RenderCheck } from "./render.js";
+import { startRender, describeFailures, RenderUnavailableError, type RenderCheck } from "./render.js";
 import { readExecutionState, recordEscalation, recordWorkerSession, type ExecutionState, type WorkerSessionFact } from "./execution-state.js";
 import { clearModelCooldown, modelCooldown, nextModelCooldown, noteModelRefusal } from "./model-cooldown.js";
 import { clearGuardRefusal, recordGuardRefusal } from "./guard-refusals.js";
@@ -251,15 +251,6 @@ class OperatorStoppedError extends Error {
 class UnconfirmedStopError extends UncertainExecutionError {}
 /** Sentinel the stop race resolves with; carries nothing. */
 class StopObserved {}
-
-/**
- * Sentinel the render check's stop race resolves with (D4): the check is not a
- * cancellable execution, so the stop does not cancel it — it only ends the
- * wait, lets the check run to its own bounded end, and sees to it that nothing
- * it saw is judged.
- */
-class StopObservedDuringRenderCheck {}
-const STOP = new StopObservedDuringRenderCheck();
 
 type Run = {
   cfg: WorkerConfig; deps: WorkerDeps; task: Task; owner: string;
@@ -1957,24 +1948,15 @@ async function acceptRender(
   await mkdir(evidenceDir, { recursive: true });
   let check: RenderCheck;
   try {
-    const running = checkRender({
+    // The check is an interruptible execution now (design §9): a stop cancels
+    // the browser and confirms its process tree, exactly as a gate or a turn is
+    // cancelled. Nothing it was about to judge is ever judged.
+    check = await controlled(r, "render check", r.cfg.turnTimeoutMs ?? TURN_TIMEOUT_MS_DEFAULT, () => startRender({
       targets: r.task.renderTargets.map((target) => join(r.cfg.workdir, target)),
       ...(r.cfg.renderViewports === undefined ? {} : { viewports: r.cfg.renderViewports }),
       evidenceDir,
       ...(r.cfg.chromeBin === undefined ? {} : { chromeBin: r.cfg.chromeBin }),
-    });
-    // The stop ends the wait, never the check (D4): the check still runs to
-    // its own end — each of its steps is bounded at 30 s — and its `finally`
-    // closes the browser.
-    const first = r.deps.stop === undefined
-      ? await running
-      : await Promise.race([running, r.deps.stop.observed.then(() => STOP)]);
-    if (first instanceof StopObservedDuringRenderCheck) {
-      emit(r, "stop-requested", "render check in progress; it ends before anything is judged (each step is bounded at 30 s)");
-      await running.catch(() => {});
-      throw new OperatorStoppedError("render check", false);
-    }
-    check = first;
+    }));
   } catch (err) {
     if (err instanceof RenderUnavailableError) {
       await owned(r, () => appendJournal(r.cfg.tasksDir, id, {
