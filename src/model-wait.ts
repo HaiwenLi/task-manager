@@ -19,7 +19,7 @@ export type ModelRefusal = { model: string; at: string; reason: string; source: 
 export type ModelWaitRecord = {
   runId: string;
   stage: ModelWaitStage;
-  /** Rounds of this run in which this task itself was refused by every model it tried. */
+  /** Rounds in which this task itself was refused by every model it tried, per stage, across runs. Only a manual retry clears it. */
   rounds: number;
   /** When this run's first refusal of this task happened; null while the task itself was never refused. */
   firstRefusedAt: string | null;

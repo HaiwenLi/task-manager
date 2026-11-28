@@ -183,7 +183,13 @@ async function retryRefusal(
 ): Promise<string | null> {
   const store = new TaskStore(tasksDir);
   const task = await store.get(id);
-  if (task.status !== "blocked") return `task ${id} is ${task.status}; retry only reopens blocked tasks`;
+  // A deferral is not a status (design §6): the task is open while it waits,
+  // and a manual retry is the documented way to start its rounds again. Every
+  // other open task stays out of reach, as before.
+  const deferred = task.status === "open" && await readModelWait(tasksDir, id) !== null;
+  if (task.status !== "blocked" && !deferred) {
+    return `task ${id} is ${task.status}; retry only reopens blocked tasks or a deferred open one`;
+  }
 
   const attempt = await readAttempt(tasksDir, id);
   if (attempt !== null && attempt.phase !== "settled") {

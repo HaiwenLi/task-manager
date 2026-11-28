@@ -266,9 +266,10 @@ The verdict is scoped to the task's own chain and to one controller:
    waiting for the owner.
 - *Call.* `modelCooldownMs` defaults to 60 000 ms (60 seconds; the value it replaces is 900 000 ms)
   and `modelRounds` to 4 (`src/model-wait.ts`). With four models and a 60 000 ms window, the fourth
-  round starts 180 000 ms after the first refusal, before that round's own runtime. *(The count as
-  built is per run, so a restart starts again at round 0; it is to be anchored to the persisted
-  first-refusal time instead — §18, P3.)*
+  round starts 180 000 ms after the first refusal, before that round's own runtime. The count is
+  anchored to the persisted record, not to the process: stopping and restarting the queue continues at
+  the round it reached, and only a manual `retry` clears the count and the first-refusal time
+  (`refusedRound` in `src/worker.ts`).
 - The board-wide cooldown table keeps its role within a window: a model that refused is skipped by
   every task until its entry expires or a success clears it. It no longer causes `blocked`, and it is
   never read as evidence (§4.2).
@@ -303,7 +304,9 @@ The verdict is scoped to the task's own chain and to one controller:
 - *Call.* A manual `taskctl retry` of a deferred task keeps the earliest time already recorded — a
   retry does not justify asking a model that refused a moment ago again — and starts its rounds
   again: the count and the time of the first refusal are cleared, so the retry buys a fresh
-  `modelRounds`.
+  `modelRounds`. A deferred task is `open`, not `blocked`, so `retry` accepts an open task that
+  carries a deferral as well as a blocked one; that is the only open task it reopens
+  (`retryRefusal`, `src/reconcile.ts`).
 - *Call.* `run --batch` does not wait for a window. A task that is deferred in a batch stops the
   batch: the command prints the next time the task may run and exits 0, since nothing is `blocked`.
   An outage stops the batch with the report of §7 and exit 3. *(Exit 0 meaning both "finished" and
@@ -518,7 +521,8 @@ One per item of §14:
 - part 1: a refusal rotates the chain and spends no retry; a fully refused round defers the task and
   leaves it `open`; the stuck list shows a deferral from its first round; an acceptance only off the
   task's chain leaves the task deferred and does not stop the run; `run` refuses to start beside a
-  live watch lock and starts beside a stale one.
+  live watch lock and starts beside a stale one; a restart continues a deferral's round count and
+  first-refusal time instead of starting again at round 0, and the review counts its rounds anew.
 - part 1, the review stage: a refused reviewer round defers the task and writes
   `review-pending.json` while the task stays `open`; a timed-out reviewer keeps the park; a crashed
   one ends `awaiting-human`.
@@ -698,7 +702,6 @@ hold, and what the review removed was claims it could not carry.
 
 | # | What is still to build | Where the rule is written |
 |---|---|---|
-| P3 | The round count is anchored to the persisted first-refusal time instead of the run id, so a restart does not reset "three or four tries" to round 0. | §6, step 5, and `modelRounds` |
 | P5 | An ordered effective dispatch chain: owner authorization stays valid without a fresh catalogue; an unauthorized tail does not refuse a safe head. | §5 |
 | P6 | Remove the per-task rotation position in `tasks/<id>/models.json`; every round already starts at the head. | §6.1 |
 | P7 | Remove the unreachable quota branch: the hint list, the classifier, `quotaBackoffMs` and `quotaPause`. | §6 |
@@ -715,10 +718,12 @@ hold, and what the review removed was claims it could not carry.
 | P18 | A split child inherits its parent's declared lane, and the split path records an example. | §12 |
 | P19 | The cooldown/lease redesign the TRIZ lens asked for: per-(task, stage, model) refusal history, and a board-level epoch-fenced probe lease so one task's refusal cannot suppress an independent task's probe. Not in this round; the scoped evidence rule above removes the false verdict it was aimed at. | §4.2, §6 |
 
-**Landed since the review.** Two items, on 2026-11-29: P4, where the controller reads an acceptance
+**Landed since the review.** Three items, on 2026-11-29: P4, where the controller reads an acceptance
 anywhere in the run before it declares an outage, so an acceptance off the task's chain leaves the
-task deferred instead of stopping the run; and P2, where `run` refuses to start beside a live watch
-lock and names its owner. The markers in §4.2 and §6 are removed, and §13 carries both regressions.
+task deferred instead of stopping the run; P2, where `run` refuses to start beside a live watch lock
+and names its owner; and P3, where the round count is anchored to the persisted record so a restart
+continues the owner's "three or four tries" instead of starting at round 0. The markers in §4.2 and
+§6 are removed, and §13 carries all three regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

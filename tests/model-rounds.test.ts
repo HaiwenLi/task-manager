@@ -7,6 +7,7 @@ import { latestNote } from "../src/handoff.js";
 import { readJournal } from "../src/journal.js";
 import { clearModelCooldown, noteModelRefusal } from "../src/model-cooldown.js";
 import { readAttempt, readRuntime } from "../src/runtime.js";
+import { retryTask } from "../src/reconcile.js";
 import { runCli } from "../src/cli.js";
 import { serializeTaskFile, type Task } from "../src/task-file.js";
 import { TaskStore } from "../src/task-store.js";
@@ -207,7 +208,7 @@ describe("a fully refused round", () => {
     expect(await journal()).toMatch(/model-deferred round 0\/4; next /);
   });
 
-  it("counts rounds within one run, and starts another run from round 0", async () => {
+  it("keeps one round count across runs, and runId names only the latest writer", async () => {
     const first = newRunContext();
     for (let round = 1; round <= 3; round++) expect(await run(allRefuse().adapter, [], { run: first })).toBe("open");
     expect(await readModelWait(tasks, "a")).toMatchObject({ runId: first.id, rounds: 3 });
@@ -215,7 +216,7 @@ describe("a fully refused round", () => {
     const second = newRunContext();
     expect(await run(allRefuse().adapter, [], { run: second })).toBe("open");
 
-    expect(await readModelWait(tasks, "a")).toMatchObject({ runId: second.id, rounds: 1 });
+    expect(await readModelWait(tasks, "a")).toMatchObject({ runId: second.id, rounds: 4 });
   });
 
   it("is not offered again in this run once its rounds are spent, and nothing is decided in the attempt", async () => {
@@ -232,7 +233,7 @@ describe("a fully refused round", () => {
     expect(await journal()).not.toMatch(/model-outage/);
 
     expect(await run(allRefuse().adapter, [], { run: newRunContext() })).toBe("open");
-    expect(await readModelWait(tasks, "a")).toMatchObject({ rounds: 1 });
+    expect(await readModelWait(tasks, "a")).toMatchObject({ rounds: MODEL_ROUNDS_DEFAULT + 1 });
   });
 
   it("treats a refused wrap-up turn as a refusal too, and notes the table for it", async () => {
@@ -339,6 +340,51 @@ describe("after modelRounds rounds", () => {
     expect(await journal())
       .toMatch(/worker model-deferred rounds 4\/4 over \S+ since \S+; x\/other served another task, none on this task's chain; no verdict, the task waits for the owner; q\/one:/);
     expect(await readModelWait(tasks, "a")).toMatchObject({ runId: context.id, rounds: 4 });
+  });
+
+  it("continues the round count across a restart, and keeps the first refusal", async () => {
+    const first = newRunContext();
+    expect(await round(allRefuse().adapter, first)).toBe("open");
+    expect(await round(allRefuse().adapter, first)).toBe("open");
+    const anchored = (await readModelWait(tasks, "a"))!.firstRefusedAt;
+    expect(anchored).not.toBeNull();
+
+    // The owner stopped the queue and started a new one: the count it reached
+    // is the persisted record's, not the new process's (design §6, §18 P3).
+    const second = newRunContext();
+    expect(await round(allRefuse().adapter, second)).toBe("open");
+    expect(await readModelWait(tasks, "a")).toMatchObject({ rounds: 3, firstRefusedAt: anchored });
+    expect(await round(allRefuse().adapter, second)).toBe("open");
+    expect(await readModelWait(tasks, "a")).toMatchObject({ rounds: 4, firstRefusedAt: anchored });
+
+    // The fourth round spends the budget: the controller decides, as in one process.
+    expect((await settle(config({ run: second }), ["a"])).outcome).toEqual({ held: [], outage: { taskId: "a" } });
+  });
+
+  it("a manual retry of a deferred task keeps its time and starts the rounds again", async () => {
+    const context = newRunContext();
+    expect(await round(allRefuse().adapter, context)).toBe("open");
+    expect(await round(allRefuse().adapter, context)).toBe("open");
+    const before = (await readModelWait(tasks, "a"))!;
+    expect(before).toMatchObject({ rounds: 2, firstRefusedAt: expect.any(String) });
+
+    const outcome = await retryTask(tasks, "a", { registryDir: join(root, "registry") });
+
+    expect(outcome.ok).toBe(true);
+    expect(await readModelWait(tasks, "a")).toMatchObject({ rounds: 0, firstRefusedAt: null, nextAt: before.nextAt });
+    // A fresh budget: the next refusal is round 1, not round 3.
+    expect(await run(allRefuse().adapter, [], { run: newRunContext() })).toBe("open");
+    expect(await readModelWait(tasks, "a")).toMatchObject({ rounds: 1 });
+  });
+
+  it("counts each stage's rounds separately, so a review does not inherit the worker's count", async () => {
+    const context = newRunContext();
+    expect(await round(allRefuse().adapter, context)).toBe("open");
+    expect(await round(allRefuse().adapter, context)).toBe("open");
+    expect(await readModelWait(tasks, "a")).toMatchObject({ stage: "worker", rounds: 2 });
+
+    expect(await run(refused().adapter, [], { ...REVIEW, run: context }, { review: undefined })).toBe("open");
+    expect(await readModelWait(tasks, "a")).toMatchObject({ stage: "review", rounds: 1 });
   });
 
   it("honours a configured round budget", async () => {
@@ -494,6 +540,23 @@ describe("a refused review", () => {
     expect(await store.get("a")).toMatchObject({ status: "open" });
     expect((await latestNote(tasks, "a"))?.markdown).toContain("review-failed");
     expect(await pending()).toBeNull();
+  });
+
+  it("does not inherit the other stage's count when a record outlives a crash window", async () => {
+    // A refused review parks with review-pending.json and its own record. The
+    // crash window reproduced here is the one between that write and the
+    // record's rewrite: model-wait.json still names the worker's last rounds.
+    expect(await run(refused().adapter, [], REVIEW, { review: undefined })).toBe("open");
+    expect(await readModelWait(tasks, "a")).toMatchObject({ stage: "review", rounds: 1 });
+    const now = new Date().toISOString();
+    await writeModelWait(tasks, "a", {
+      runId: "an-older-run", stage: "worker", rounds: 2,
+      firstRefusedAt: now, refusals: [], nextAt: new Date(0).toISOString(), updatedAt: now,
+    });
+
+    // Recovery resumes only the review, and its count starts at this stage's first round.
+    expect(await run(refused().adapter, [], { ...REVIEW, run: newRunContext() }, { review: undefined })).toBe("open");
+    expect(await readModelWait(tasks, "a")).toMatchObject({ stage: "review", rounds: 1 });
   });
 
   it("after modelRounds rounds with no task served, keeps the evidence and tells the run to stop", async () => {

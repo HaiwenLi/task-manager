@@ -86,6 +86,29 @@ describe("reconcile", () => {
 });
 
 describe("retry", () => {
+  it("still refuses an open task that carries no deferral", async () => {
+    await writeTask("open");
+    const outcome = await retryTask(tasksDir, "t1", { registryDir, baseWorkdir: root });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.reason).toContain("open");
+  });
+
+  it("reopens an open task that is only deferred, and starts its rounds again", async () => {
+    await writeTask("open");
+    await writeModelWait(tasksDir, "t1", {
+      runId: "run", stage: "worker", rounds: 3, firstRefusedAt: "2026-11-25T10:00:00.000Z",
+      refusals: [], nextAt: "2026-11-25T10:05:00.000Z", updatedAt: "2026-11-25T10:01:00.000Z",
+    });
+
+    const outcome = await retryTask(tasksDir, "t1", { registryDir, baseWorkdir: root });
+
+    expect(outcome.ok).toBe(true);
+    // The window is kept; the count and the first-refusal time start over.
+    expect(await readModelWait(tasksDir, "t1")).toMatchObject({
+      rounds: 0, firstRefusedAt: null, nextAt: "2026-11-25T10:05:00.000Z",
+    });
+  });
+
   it("refuses to replay an unsettled attempt", async () => {
     await writeTask("blocked");
     await writeAttempt("active");

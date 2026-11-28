@@ -213,7 +213,7 @@ async function deferralLine(id: string, wait: ModelWaitRecord, ctx: StuckContext
   // only when the board's locks are all cold does it fall to the owner.
   const inFlight = await ctx.running();
   return `${id}  等模型窗口  第 ${wait.rounds}/${ctx.modelRounds} 轮已用尽，${
-    inFlight ? "等在跑的尝试结算后判断" : "等所有者处理：改好配置后新的 taskctl run 从第 0 轮开始"
+    inFlight ? "等在跑的尝试结算后判断" : "等所有者处理：改好配置后直接 run 会按已用尽的轮数再判一次；taskctl retry 重新计轮"
   }`;
 }
 

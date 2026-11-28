@@ -122,7 +122,7 @@ describe("what holds a task back", () => {
     expect(modelWaitHold(spent, run.id, 4, new Date(T0.getTime() + 999_999))).toEqual({ kind: "exhausted", rounds: 4 });
   });
 
-  it("lets another run start a spent deferral from round 0, after its window", () => {
+  it("lets another run offer a spent deferral once its window has passed", () => {
     expect(modelWaitHold(record({ rounds: MODEL_ROUNDS_DEFAULT }), "another-run", 4, new Date(T0.getTime() + 60_000))).toBeNull();
     expect(modelWaitHold(record({ rounds: 4 }), "another-run", 4, T0)).toMatchObject({ kind: "window" });
   });

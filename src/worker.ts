@@ -1195,9 +1195,11 @@ async function refusedRound(
 ): Promise<"open"> {
   const now = new Date();
   const previous = await readModelWait(r.cfg.tasksDir, r.task.id);
-  // Rounds are counted within one run and one stage. A pass in which this task
-  // itself was refused is a round; one where every model was already cooling is not.
-  const earlier = previous !== null && previous.runId === r.run.id && previous.stage === stage ? previous : null;
+  // Rounds are counted per stage across runs: the persisted record is the
+  // anchor, so stopping and restarting the queue does not reset the owner's
+  // "three or four tries" (design §6, §18 P3). Only a manual retry clears the
+  // record; `runId` names the writer of the latest update and nothing else.
+  const earlier = previous !== null && previous.stage === stage ? previous : null;
   const rounds = (earlier?.rounds ?? 0) + (refused ? 1 : 0);
   // The round's earliest refusal, not the first-tried model's latest one: a wrap can
   // refuse a model twice, and `addRefusal` replaces its entry in place, so the head

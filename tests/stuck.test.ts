@@ -147,7 +147,7 @@ describe("taskctl status --stuck", () => {
     // No attempt is in flight: the run that spent these rounds has stopped, as one does for an outage.
     expect(lines).toEqual([
       "001-wait  等模型窗口  第 2/4 轮，下次 2026-11-25T10:01:00.000Z",
-      "002-spent  等模型窗口  第 4/4 轮已用尽，等所有者处理：改好配置后新的 taskctl run 从第 0 轮开始",
+      "002-spent  等模型窗口  第 4/4 轮已用尽，等所有者处理：改好配置后直接 run 会按已用尽的轮数再判一次；taskctl retry 重新计轮",
     ]);
   });
 
