@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -85,10 +85,53 @@ describe("taskctl add requires the lane", () => {
 
   it("an explicit simple lane is not second-guessed by a negation", async () => {
     const code = await runCli(["add", "这不是简单任务，要重构登录模块", "--tasks-dir", dir, "--id", "001-a", "--simple"], {
-      ...noTerminal, ...silent, adapter: clarifier([]),
+      ...noTerminal, ...silent, allowUnsignedLane: true, adapter: clarifier([]),
     });
     expect(code).toBe(0);
     expect(await new TaskStore(dir).get("001-a")).toMatchObject({ status: "open", complexity: "simple", execution: "continuous" });
+  });
+
+  it("refuses --quick and --simple from a caller without a terminal, and creates nothing", async () => {
+    for (const lane of ["quick", "simple"]) {
+      const errors: string[] = [];
+      const calls: string[] = [];
+      const code = await runCli(["add", "修 README 错字", `--${lane}`, "--tasks-dir", dir, "--id", `00-${lane}`], {
+        ...noTerminal, adapter: clarifier(calls), log: () => {}, err: (line) => errors.push(line),
+      });
+      expect(code).toBe(2);
+      expect(errors[0]).toContain(`--${lane} needs a terminal`);
+      expect(errors[0]).toContain("--complex");
+      expect(calls).toEqual([]);
+    }
+    expect(await readdir(root)).toEqual([]);
+  });
+
+  it("accepts --complex from the same caller, and records the flag as the source", async () => {
+    const code = await runCli(["add", "重构登录模块", "--complex", "--tasks-dir", dir, "--id", "003-c"], {
+      ...noTerminal, ...silent, adapter: clarifier([]),
+    });
+    expect(code).toBe(0);
+    expect(JSON.parse(await readFile(join(dir, "003-c", "classification.json"), "utf8")))
+      .toMatchObject({ lane: "complex", source: "flag" });
+  });
+
+  it("takes the programmatic opt-in for an unsigned lane, and records it as a flag", async () => {
+    const code = await runCli(["add", "改 README 错字", "--simple", "--tasks-dir", dir, "--id", "004-s"], {
+      ...noTerminal, ...silent, allowUnsignedLane: true, adapter: clarifier([]),
+    });
+    expect(code).toBe(0);
+    expect(JSON.parse(await readFile(join(dir, "004-s", "classification.json"), "utf8")))
+      .toMatchObject({ lane: "simple", source: "flag" });
+  });
+
+  it("records a script's answer as the script source", async () => {
+    const askLane = vi.fn(async () => "simple");
+    const code = await runCli(["add", "改 README 错字", "--tasks-dir", dir, "--id", "005-b"], {
+      askLane, ...silent, adapter: clarifier([]),
+    });
+    expect(code).toBe(0);
+    expect(JSON.parse(await readFile(join(dir, "005-b", "classification.json"), "utf8")))
+      .toMatchObject({ lane: "simple", source: "script" });
   });
 
   it("asks once through the terminal seam and takes the answer as the lane", async () => {
@@ -100,11 +143,16 @@ describe("taskctl add requires the lane", () => {
     expect(askLane).toHaveBeenCalledTimes(1);
     for (const lane of ["quick", "simple", "complex"]) expect(questions[0]).toContain(lane);
     expect(await new TaskStore(dir).get("002-b")).toMatchObject({ status: "open", complexity: "simple", quick: false });
+    // An injected seam is a script answering, not the owner at a terminal.
+    expect(JSON.parse(await readFile(join(dir, "002-b", "classification.json"), "utf8")))
+      .toMatchObject({ lane: "simple", source: "script" });
   });
 
   it("does not ask when a lane flag is given", async () => {
     const askLane = vi.fn(async () => "complex");
-    expect(await runCli(["add", "把这个表格的两列合并", "--tasks-dir", dir, "--id", "001-merge", "--quick"], { askLane, ...silent, adapter: clarifier([]) })).toBe(0);
+    expect(await runCli(["add", "把这个表格的两列合并", "--tasks-dir", dir, "--id", "001-merge", "--quick"], {
+      askLane, ...silent, allowUnsignedLane: true, adapter: clarifier([]),
+    })).toBe(0);
     expect(askLane).not.toHaveBeenCalled();
   });
 

@@ -37,7 +37,7 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-const silent = { log: () => {}, err: () => {} };
+const silent = { log: () => {}, err: () => {}, allowUnsignedLane: true };
 
 /** A record `minute` minutes into 2026, so "newest first" is a fact and not file order. */
 function note(overrides: Partial<FeedbackRecord> & { task: string; note: string }, minute = 0): FeedbackRecord {
@@ -148,7 +148,7 @@ describe("consensus answers", () => {
 
   async function addNeedingInformation(adapter: AgentAdapter): Promise<void> {
     const lines: string[] = [];
-    const logged = await runCli(["add", "改登录接口", "--tasks-dir", tasks, "--id", "a", "--simple"], { adapter, log: (line) => lines.push(line) });
+    const logged = await runCli(["add", "改登录接口", "--tasks-dir", tasks, "--id", "a", "--simple"], { adapter, log: (line) => lines.push(line), allowUnsignedLane: true });
     expect(logged).toBe(0);
     expect(lines.join("\n")).toContain(join("tasks", "a", "questions.md"));
   }
@@ -216,7 +216,7 @@ describe("consensus answers", () => {
 
     const capture = { prompt: "" };
     await runCli(["add", "改登录接口", "--tasks-dir", tasks, "--id", "next", "--simple"], {
-      adapter: clarifyWith(spec.replace("needs-information", "clear"), capture), log: () => {},
+      adapter: clarifyWith(spec.replace("needs-information", "clear"), capture), log: () => {}, allowUnsignedLane: true,
     });
     // Execution-stage corrections are still human corrections about similar
     // work, so they travel too — labelled with the stage they were about.

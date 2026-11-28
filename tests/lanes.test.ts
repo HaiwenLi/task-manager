@@ -14,7 +14,7 @@ import type { AcceptanceResult } from "../src/acceptance.js";
 import { runTask, type WorkerConfig } from "../src/worker.js";
 import { checkRender, describeFailures, parseViewport, RenderUnavailableError } from "../src/render.js";
 
-const silent = { log: () => {} };
+const silent = { log: () => {}, allowUnsignedLane: true };
 
 /** An adapter that fails loudly: a lane that should not call a model must not. */
 function noModel(): AgentAdapter {
@@ -85,7 +85,7 @@ describe("taskctl add — quick lane", () => {
     const dir = await mkdtemp(join(tmpdir(), "taskctl-quick-"));
     const errors: string[] = [];
     const code = await runCli(["add", "删掉线上那张表", "--quick", "--risk", "high", "--tasks-dir", dir], {
-      log: () => {}, err: (line) => errors.push(line), adapter: noModel(),
+      log: () => {}, err: (line) => errors.push(line), adapter: noModel(), allowUnsignedLane: true,
     });
     expect(code).toBe(2);
     expect(errors.join("\n")).toMatch(/quick cannot be combined/);
@@ -97,7 +97,7 @@ describe("taskctl add — verify declaration", () => {
     const dir = await mkdtemp(join(tmpdir(), "taskctl-verify-"));
     const errors: string[] = [];
     const code = await runCli(["add", "跑测试", "--quick", "--verify", "mechanical", "--tasks-dir", dir], {
-      log: () => {}, err: (line) => errors.push(line), adapter: noModel(),
+      log: () => {}, err: (line) => errors.push(line), adapter: noModel(), allowUnsignedLane: true,
     });
     expect(code).toBe(2);
     expect(errors.join("\n")).toMatch(/needs --acceptance/);
@@ -107,7 +107,7 @@ describe("taskctl add — verify declaration", () => {
     const dir = await mkdtemp(join(tmpdir(), "taskctl-verify-"));
     const errors: string[] = [];
     const code = await runCli(["add", "做个页面", "--quick", "--verify", "render", "--tasks-dir", dir], {
-      log: () => {}, err: (line) => errors.push(line), adapter: noModel(),
+      log: () => {}, err: (line) => errors.push(line), adapter: noModel(), allowUnsignedLane: true,
     });
     expect(code).toBe(2);
     expect(errors.join("\n")).toMatch(/needs at least one --target/);

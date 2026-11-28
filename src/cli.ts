@@ -57,6 +57,14 @@ export type CliDeps = {
   signals?: SignalSource;
   /** Test seam for the one lane question `add` asks a terminal; production asks on the terminal. */
   askLane?: (question: string) => Promise<string | null>;
+  /**
+   * The programmatic owner's opt-in for `--quick` / `--simple` without a
+   * terminal. A flag from an ordinary non-interactive caller may only be
+   * `complex` (design §12): an agent adding tasks on the owner's behalf must
+   * not put unsigned work on the board with one flag. A script that embeds
+   * taskctl sets this explicitly.
+   */
+  allowUnsignedLane?: boolean;
   /** Test seam for watch filesystem events and timing; production leaves it absent. */
   watch?: WatchOptions;
   /** Test seam for observing watch scheduling; production leaves it absent. */
@@ -347,20 +355,40 @@ export async function askOnTerminal(
   return answer;
 }
 
-/** The lane the operator declared: one flag, else one question; never the wording of the intent. */
-async function declaredLane(flags: Map<string, string>, deps: CliDeps): Promise<ManagementLane> {
+/** How the lane was declared: the owner's terminal answer, a flag, or a script's answer. */
+export type LaneSource = "terminal" | "flag" | "script";
+
+/**
+ * The lane the operator declared: one flag, else one question; never the
+ * wording of the intent. A flag from a caller without a terminal may only be
+ * `complex` — the lane that waits for the owner's signature — unless the
+ * programmatic caller opted in (design §12).
+ */
+async function declaredLane(
+  flags: Map<string, string>, deps: CliDeps,
+): Promise<{ lane: ManagementLane; source: LaneSource }> {
   const given = LANES.filter((lane) => flags.has(lane));
   if (given.length > 1) {
     throw new UsageError("--quick, --simple and --complex are mutually exclusive: declare exactly one lane");
   }
-  if (given.length > 0) return given[0]!;
-  const reply = await (deps.askLane ?? askOnTerminal)(LANE_QUESTION);
+  if (given.length > 0) {
+    const lane = given[0]!;
+    if (lane !== "complex" && process.stdin.isTTY !== true && deps.allowUnsignedLane !== true) {
+      throw new UsageError(
+        `--${lane} needs a terminal: a caller without one may only declare --complex; run add on the owner's terminal, or opt in programmatically`,
+      );
+    }
+    return { lane, source: "flag" };
+  }
+  const seam = deps.askLane;
+  const reply = await (seam ?? askOnTerminal)(LANE_QUESTION);
   if (reply === null) throw new UsageError(LANE_MISSING);
   const lane = parseLane(reply);
   if (lane === null) {
     throw new UsageError(`${LANE_MISSING} ("${reply}" is not a lane)`);
   }
-  return lane;
+  // An injected seam is a script answering, not the owner at a terminal.
+  return { lane, source: seam === undefined ? "terminal" : "script" };
 }
 
 /**
@@ -922,7 +950,7 @@ async function addCommand(
   if (intent.length === 0) {
     throw new UsageError("add requires the intent as an argument");
   }
-  const lane = await declaredLane(flags, deps);
+  const { lane, source } = await declaredLane(flags, deps);
   const configPath = flags.get("config") ?? "taskctl.json";
   const cfg = resolveConfig(await readConfig(configPath), configPath);
   const tasksDir = flags.get("tasks-dir") ? resolve(flags.get("tasks-dir")!) : cfg.tasksDir;
@@ -1046,7 +1074,7 @@ async function addCommand(
     const assessment = parseIntakeAssessment(specText);
     await store.updateFields(id, { criteria });
     await writeRuntime(tasksDir, id, "classification.json", {
-      lane, source: "operator",
+      lane, source,
       sufficiency: assessment.sufficiency,
       reason: assessment.reason, model: directModel(cfg) ?? "(backend-default)", type, at: new Date().toISOString(),
     });

@@ -16,7 +16,7 @@ function fakeAdapter(text: string): AgentAdapter {
   };
 }
 
-const silent = { log: () => {} };
+const silent = { log: () => {}, allowUnsignedLane: true };
 
 /** A spec as a model may still write it: the 管理分类 section is ignored since 2026-11-25 — the lane is the operator's — and is kept here to prove it. */
 function assessedSpec(lane: string, sufficiency = "clear", questions = ""): string {
@@ -105,7 +105,7 @@ describe("taskctl add", () => {
     const task = await new TaskStore(dir).get("classified-simple");
     expect(task).toMatchObject({ status: "open", complexity: "simple", execution: "continuous", verify: "human", quick: false });
     const record = JSON.parse(await readFile(join(dir, "classified-simple", "classification.json"), "utf8"));
-    expect(record).toMatchObject({ lane: "simple", source: "operator", sufficiency: "clear" });
+    expect(record).toMatchObject({ lane: "simple", source: "flag", sufficiency: "clear" });
     expect(record).not.toHaveProperty("proposedLane");
     expect(record).not.toHaveProperty("laneEscalated");
   });
@@ -131,7 +131,7 @@ describe("taskctl add", () => {
     expect(code).toBe(0);
     expect(await new TaskStore(dir).get("bad-lane")).toMatchObject({ status: "draft", complexity: "complex", execution: "iterative" });
     const record = JSON.parse(await readFile(join(dir, "bad-lane", "classification.json"), "utf8"));
-    expect(record).toMatchObject({ lane: "complex", source: "operator" });
+    expect(record).toMatchObject({ lane: "complex", source: "flag" });
     expect(record).not.toHaveProperty("proposedLane");
     expect(record).not.toHaveProperty("laneEscalated");
   });
@@ -145,7 +145,7 @@ describe("taskctl add", () => {
     const task = await new TaskStore(dir).get("operator-simple");
     expect(task).toMatchObject({ status: "open", complexity: "simple", execution: "continuous" });
     const record = JSON.parse(await readFile(join(dir, "operator-simple", "classification.json"), "utf8"));
-    expect(record).toMatchObject({ lane: "simple", source: "operator" });
+    expect(record).toMatchObject({ lane: "simple", source: "flag" });
     expect(record).not.toHaveProperty("proposedLane");
   });
 

@@ -74,7 +74,7 @@ describe("the clarify session of add and the planner of split", () => {
   it("fall back to the backend's default model when neither is set, and the record says so", async () => {
     const { adapter, asked } = answering("## 目标\n改好\n## 验收标准\n- C1 可验证\n");
 
-    expect(await runCli(["add", "一个很小的任务", "--simple", "--tasks-dir", tasks, "--id", "002-tiny"], { log: () => {}, adapter })).toBe(0);
+    expect(await runCli(["add", "一个很小的任务", "--simple", "--tasks-dir", tasks, "--id", "002-tiny"], { log: () => {}, allowUnsignedLane: true, adapter })).toBe(0);
 
     expect(asked).toEqual([undefined]);
     expect(await readRuntime<{ model: string }>(tasks, "002-tiny", "classification.json")).toMatchObject({ model: "(backend-default)" });

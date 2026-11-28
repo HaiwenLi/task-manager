@@ -481,15 +481,15 @@ Each decision, and the section that implements it:
 - `taskctl add` requires the lane: `--quick`, `--simple` or `--complex`. *Call.* `taskctl add` asks
   once when stdin is a terminal; otherwise it exits with a usage error that names the three lanes.
 - **A lane given without a terminal may only be `complex`**, the lane that waits for the owner's
-  signature. `--quick` and `--simple` from a non-interactive caller are refused unless the owner
-  passes an explicit opt-in. The reason is the anti-goal in §2: an agent that adds tasks on the
-  owner's behalf would otherwise put unsigned work on the board with one flag. *(Not built: any lane
-  flag is accepted from any caller today — §18, P16.)*
+  signature. `--quick` and `--simple` from a non-interactive caller are refused unless the
+  programmatic caller passes an explicit opt-in (`allowUnsignedLane` in `CliDeps`). The reason is the
+  anti-goal in §2: an agent that adds tasks on the owner's behalf would otherwise put unsigned work on
+  the board with one flag (`declaredLane`, `src/cli.ts`).
 - The clarify session no longer classifies. The "管理分类" section drops its template;
   `parseIntakeAssessment` keeps the information-sufficiency verdict and the questions.
   `classification.json` records the lane with its source: `terminal` when the owner answered the
-  question, `flag` when a flag was given, `script` when neither. *(As built the field is always
-  `"operator"` — §18, P16.)*
+  question, `flag` when a flag was given, `script` when a script's answer was injected instead of a
+  terminal.
 - `detectComplexity`, which reads the wording of an intent for "简单任务", is removed: no wording of
   an intent decides whether a task runs without a signature.
 - *Call.* **This section amends ADR-0010** (banner dated 2026-11-28 in that file): the lane is
@@ -532,8 +532,9 @@ One per item of §14:
   unconfirmed one is `uncertain`; every operation outside the stop contract is bounded.
 - part 3: a rework turn is pointed at `rework.md` and the document carries the verdict; a carried
   document keeps its time; a lifecycle verdict writes no document.
-- part 4: a lane without a terminal cannot be `quick` or `simple`, and the recorded source is true —
-  *(not built yet, §18 P16)*; a split child inherits the parent's lane — *(not built yet, §18 P18)*.
+- part 4: a lane without a terminal cannot be `quick` or `simple`, and the recorded source is `flag`,
+  `terminal` or `script` as it happened; a split child inherits the parent's lane — *(not built yet,
+  §18 P18)*.
 
 ### Gates and live checks
 
@@ -713,17 +714,17 @@ hold, and what the review removed was claims it could not carry.
 | P13 | Subscribe `SIGBREAK` on win32; state that window close and `taskkill` fall to the lock-TTL reconcile path. | §9 |
 | P14 | Bring the render check inside the stop contract (the two bounded waits already are). | §9 |
 | P15 | One channel to the worker: the rework note keeps its status line and stops carrying the verdict beside `rework.md`. | §11 |
-| P16 | A lane flag without a terminal may only be `complex`; `classification.json` records `terminal`, `flag` or `script`. | §12 |
 | P17 | Remove `taskctl lanes` until the deferred classifier exists. | §12 |
 | P18 | A split child inherits its parent's declared lane, and the split path records an example. | §12 |
 | P19 | The cooldown/lease redesign the TRIZ lens asked for: per-(task, stage, model) refusal history, and a board-level epoch-fenced probe lease so one task's refusal cannot suppress an independent task's probe. Not in this round; the scoped evidence rule above removes the false verdict it was aimed at. | §4.2, §6 |
 
-**Landed since the review.** Three items, on 2026-11-29: P4, where the controller reads an acceptance
+**Landed since the review.** Four items, on 2026-11-29: P4, where the controller reads an acceptance
 anywhere in the run before it declares an outage, so an acceptance off the task's chain leaves the
 task deferred instead of stopping the run; P2, where `run` refuses to start beside a live watch lock
-and names its owner; and P3, where the round count is anchored to the persisted record so a restart
-continues the owner's "three or four tries" instead of starting at round 0. The markers in §4.2 and
-§6 are removed, and §13 carries all three regressions.
+and names its owner; P3, where the round count is anchored to the persisted record so a restart
+continues the owner's "three or four tries" instead of starting at round 0; and P16, where a lane flag
+without a terminal may only be `complex` and the record carries the true source. The markers in §4.2,
+§6 and §12 are removed, and §13 carries all four regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

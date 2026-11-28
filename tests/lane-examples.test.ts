@@ -83,7 +83,7 @@ describe("lane examples on disk", () => {
 });
 
 describe("taskctl add records the declared lane", () => {
-  const silent = { log: (): void => {}, err: (): void => {} };
+  const silent = { log: (): void => {}, err: (): void => {}, allowUnsignedLane: true };
   const lines = async (): Promise<Array<Record<string, unknown>>> =>
     (await readFile(lanesPath(dir), "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
 
@@ -131,7 +131,7 @@ describe("taskctl add records the declared lane", () => {
     // A directory where the file should be: the append cannot land.
     await mkdir(lanesPath(dir), { recursive: true });
     const said: string[] = [];
-    const code = await runCli(["add", "把这个表格的两列合并", "--tasks-dir", dir, "--id", "006-q", "--quick"], { log: (line) => said.push(line), err: () => {}, adapter: noModel });
+    const code = await runCli(["add", "把这个表格的两列合并", "--tasks-dir", dir, "--id", "006-q", "--quick"], { log: (line) => said.push(line), err: () => {}, allowUnsignedLane: true, adapter: noModel });
     expect(code).toBe(0);
     expect(said.join("\n")).toMatch(/006-q\s+open\s+quick/);
     expect(said.join("\n")).toMatch(/006-q\s+lane example not recorded/);

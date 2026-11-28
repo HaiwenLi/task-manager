@@ -695,7 +695,7 @@ describe("run, add and split through the CLI", () => {
 
   /** `runCli`'s deps: the adapter that can be asked, and the captured output; a test adds its own seams. */
   function cli(extra: CliDeps = {}): CliDeps {
-    return { adapter, log: (line) => lines.push(line), err: (line) => errors.push(line), ...extra };
+    return { adapter, log: (line) => lines.push(line), err: (line) => errors.push(line), allowUnsignedLane: true, ...extra };
   }
 
   async function writeConfig(settings: Record<string, unknown>): Promise<string> {
