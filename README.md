@@ -229,7 +229,6 @@ taskctl accept [--note "…"] 人工放行，可附一条给下次的备注
 taskctl reject --stage …    人工打回，要说明是哪个环节的问题（clarify → 退回 draft）
 taskctl audit --verdict …   抽查已完成的
 taskctl metrics             哪个环节在拖后腿、工作被谁退回来
-taskctl lanes             按车道列出每次声明的示例（.taskctl/lanes.jsonl）
 taskctl recall --task <id>   预览这个任务会注入的相关记忆；配了 fixedSources 时先打印固定来源，有文件读不到就退出码 1；--query "<查询串>" 检索手写的查询串，只读不写
 taskctl learn --note "…"    记一条偏好（原话 → 改法），下次澄清会读到
 taskctl template --type …   看某类任务的必答/可推/补问模板
@@ -293,7 +292,7 @@ worker 会话的提示词按固定顺序组装。标了「新」的五节都是�
 
 ### 车道示例
 
-`.taskctl/lanes.jsonl` 每次把任务写进看板的 `taskctl add` 追加一行：id、时间、声明的车道、任务类型、标题、意图（最多 500 字符，超出以 `…` 标记）、验收标准条数。澄清会话失败的那次也记（标准数为 0）；没给车道而被拒绝的 `add` 不记。它只追加、不压缩，坏行在读取时跳过。`taskctl lanes` 按车道分组打印——quick、simple、complex 的固定顺序，空组也显示。这是日后让模型给车道建议、以及三条车道说明清单的材料。它是证据不是状态：手工删改不影响任何任务的执行。
+`.taskctl/lanes.jsonl` 每次把任务写进看板的 `taskctl add` 追加一行：id、时间、声明的车道、任务类型、标题、意图（最多 500 字符，超出以 `…` 标记）、验收标准条数。澄清会话失败的那次也记（标准数为 0）；没给车道而被拒绝的 `add` 不记。它只追加、不压缩，坏行在读取时跳过。这份日志是**唯一的存放处**：在车道的模型分类器做出来之前不提供任何打印命令（`taskctl lanes` 已删除），需要时直接看文件。这是日后让模型给车道建议、以及三条车道说明清单的材料。它是证据不是状态：手工删改不影响任何任务的执行。
 
 ### taskctl metrics — 谁在把工作退回来
 

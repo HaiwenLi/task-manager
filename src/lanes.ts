@@ -5,7 +5,9 @@ import { LANES, TEMPLATES, type ManagementLane, type TaskType } from "./intake.j
 /**
  * One operator-declared lane, kept as evidence: the material the later
  * classifier and the three description lists are built from. Written for every
- * `add` that put a task on the board, and never read back as state.
+ * `add` that put a task on the board, and never read back as state. The file is
+ * the only store: nothing prints it until the deferred classifier exists
+ * (design §12).
  */
 export type LaneExample = {
   id: string;
@@ -45,7 +47,11 @@ function boundedIntent(intent: string): string {
   return points.length <= LANE_INTENT_LIMIT ? trimmed : `${points.slice(0, LANE_INTENT_LIMIT).join("")}…`;
 }
 
-/** All examples, oldest first; a missing file reads as empty and a corrupt line is skipped. */
+/**
+ * All examples, oldest first; a missing file reads as empty and a corrupt line
+ * is skipped. The deferred classifier reads the log through this, and the
+ * tests hold the format here while nothing prints the file.
+ */
 export async function readLaneExamples(tasksDir: string): Promise<LaneExample[]> {
   let raw: string;
   try {
@@ -79,30 +85,4 @@ function isLaneExample(value: Partial<LaneExample>): value is LaneExample {
 
 function isLane(value: unknown): value is ManagementLane {
   return typeof value === "string" && (LANES as readonly string[]).includes(value);
-}
-
-/**
- * The examples grouped by lane, in the fixed order of `LANES`: a header with the
- * count, one line per example in file order, then — only when the intent says
- * more than the title — the whole intent on one indented line, its line breaks
- * turned into `" / "`. An empty group prints `  (none)`: that no examples exist
- * for a lane is what its reader most needs to see.
- */
-export function renderLanes(examples: LaneExample[]): string[] {
-  const lines: string[] = [];
-  for (const lane of LANES) {
-    const group = examples.filter((example) => example.lane === lane);
-    lines.push(`lane ${lane} (${group.length})`);
-    if (group.length === 0) {
-      lines.push("  (none)");
-      continue;
-    }
-    for (const example of group) {
-      lines.push(`  ${example.at.slice(0, 10)}  ${example.id}  ${example.type}  criteria=${example.criteria}  ${example.title}`);
-      if (example.intent !== example.title) {
-        lines.push(`      ${example.intent.replace(/\r\n|\r|\n/g, " / ")}`);
-      }
-    }
-  }
-  return lines;
 }
