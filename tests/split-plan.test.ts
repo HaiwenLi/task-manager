@@ -13,6 +13,7 @@ import {
   type SplitPlan,
 } from "../src/split.js";
 import { definitionDigest, readRuntime } from "../src/runtime.js";
+import { readLaneExamples } from "../src/lanes.js";
 import { ready } from "../src/scheduler.js";
 import { TaskStore } from "../src/task-store.js";
 import { serializeTaskFile, type Task } from "../src/task-file.js";
@@ -113,7 +114,7 @@ describe("planning", () => {
   it("copies from the parent what the plan may not lower", async () => {
     const plan = await planned(parent({ risk: "high", humanCheck: true, tolerate: ["extra_file"], keepAtRoot: ["report.json"], workdir: "app", model: "p/m", effort: "high" }));
     expect(plan.inherited).toEqual({
-      risk: "high", humanCheck: true, tolerate: ["extra_file"], keepAtRoot: ["report.json"], workdir: "app", model: "p/m", effort: "high",
+      lane: "complex", risk: "high", humanCheck: true, tolerate: ["extra_file"], keepAtRoot: ["report.json"], workdir: "app", model: "p/m", effort: "high",
     });
   });
 
@@ -160,6 +161,19 @@ describe("planning", () => {
     expect(await readSplitPlan(tasks, "missing")).toBeNull();
   });
 
+  it("refuses a plan whose inherited lane is missing or unknown", async () => {
+    const plan = await planned();
+    await mkdir(join(tasks, plan.parentId), { recursive: true });
+    const file = join(tasks, plan.parentId, "split-plan.json");
+    await writeFile(file, JSON.stringify({ ...plan, inherited: { ...plan.inherited, lane: "unknown" } }), "utf8");
+    await expect(readSplitPlan(tasks, plan.parentId)).rejects.toThrow(/inherited lane/);
+
+    const withoutLane: Record<string, unknown> = { ...plan.inherited };
+    delete withoutLane.lane;
+    await writeFile(file, JSON.stringify({ ...plan, inherited: withoutLane }), "utf8");
+    await expect(readSplitPlan(tasks, plan.parentId)).rejects.toThrow(/inherited lane/);
+  });
+
   it("prints a plan a person can approve or reject", async () => {
     const text = renderSplitPlan(await planned()).join("\n");
     expect(text).toContain("003-feature");
@@ -179,7 +193,7 @@ describe("publication", () => {
     const plan = await planned(task);
     const result = await applySplitPlan(tasks, plan);
 
-    expect(result).toEqual({ written: ["004-feature-api", "005-feature-ui"], alreadyPresent: [], parentLinked: true });
+    expect(result).toEqual({ written: ["004-feature-api", "005-feature-ui"], alreadyPresent: [], parentLinked: true, laneExamplesFailed: [] });
 
     const api = await store.get("004-feature-api");
     expect(api).toMatchObject({
@@ -188,7 +202,9 @@ describe("publication", () => {
       dependsOn: [], risk: "high", humanCheck: true, quick: false, sessions: [], retries: 0,
     });
     expect(api.description).toContain("复用现有查询层");
-    expect(await store.get("005-feature-ui")).toMatchObject({ status: "open", parentId: "003-feature", execution: "continuous", complexity: "simple", dependsOn: ["004-feature-api"] });
+    // The planner's execution choice is an execution choice; the lane is the
+    // parent's, so the ui child is complex even though it runs continuously.
+    expect(await store.get("005-feature-ui")).toMatchObject({ status: "open", parentId: "003-feature", execution: "continuous", complexity: "complex", dependsOn: ["004-feature-api"] });
 
     const linked = await store.get("003-feature");
     expect(linked.status).toBe("draft");
@@ -202,6 +218,41 @@ describe("publication", () => {
 
     // Published, but nothing in the bundle may run until the parent is signed.
     expect(ready(await store.list(), new Set()).map((task) => task.id)).toEqual([]);
+  });
+
+  it("gives every child the parent's declared lane, whatever execution the planner chose", async () => {
+    await seed(parent({ complexity: "simple", execution: "continuous" }));
+    const plan = await planned(await store.get("003-feature"));
+
+    const result = await applySplitPlan(tasks, plan);
+
+    expect(result.laneExamplesFailed).toEqual([]);
+    // API was planned as iterative, UI as continuous: both keep their execution
+    // and take the parent's simple lane (design §12).
+    expect(await store.get("004-feature-api")).toMatchObject({ complexity: "simple", execution: "iterative", quick: false });
+    expect(await store.get("005-feature-ui")).toMatchObject({ complexity: "simple", execution: "continuous", quick: false });
+  });
+
+  it("records one lane example per child, beside the board they landed on", async () => {
+    await seed(parent({ complexity: "simple" }));
+    await applySplitPlan(tasks, await planned(await store.get("003-feature")));
+
+    const examples = await readLaneExamples(tasks);
+
+    expect(examples.map((example) => [example.id, example.lane, example.criteria])).toEqual([
+      ["004-feature-api", "simple", 2],
+      ["005-feature-ui", "simple", 1],
+    ]);
+    expect(examples[0]).toMatchObject({ type: "code", title: "导出 API", at: expect.any(String) });
+    expect(examples[0]!.intent).toContain("复用现有查询层");
+  });
+
+  it("gives a quick parent's children the quick lane", async () => {
+    await seed(parent({ complexity: "simple", quick: true }));
+    await applySplitPlan(tasks, await planned(await store.get("003-feature")));
+
+    expect(await store.get("004-feature-api")).toMatchObject({ quick: true, complexity: "simple" });
+    expect(await store.get("005-feature-ui")).toMatchObject({ quick: true, complexity: "simple" });
   });
 
   it("appends to dependencies and criteria the parent already had", async () => {
@@ -224,7 +275,7 @@ describe("publication", () => {
 
     const again = await applySplitPlan(tasks, plan);
 
-    expect(again).toEqual({ written: [], alreadyPresent: ["004-feature-api", "005-feature-ui"], parentLinked: true });
+    expect(again).toEqual({ written: [], alreadyPresent: ["004-feature-api", "005-feature-ui"], parentLinked: true, laneExamplesFailed: [] });
     expect(await snapshot()).toEqual(before);
   });
 
@@ -241,7 +292,7 @@ describe("publication", () => {
     expect(ready(await store.list(), new Set())).toEqual([]);
 
     const resumed = await applySplitPlan(tasks, plan);
-    expect(resumed).toEqual({ written: [], alreadyPresent: ["004-feature-api", "005-feature-ui"], parentLinked: true });
+    expect(resumed).toEqual({ written: [], alreadyPresent: ["004-feature-api", "005-feature-ui"], parentLinked: true, laneExamplesFailed: [] });
     expect((await store.get("003-feature")).dependsOn).toEqual(["004-feature-api", "005-feature-ui"]);
   });
 

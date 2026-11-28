@@ -19,6 +19,11 @@ export type LaneExample = {
   criteria: number;
 };
 
+/** The lane a task file declares: quick, else its complexity. */
+export function declaredLaneOf(task: { quick: boolean; complexity: "simple" | "complex" }): ManagementLane {
+  return task.quick ? "quick" : task.complexity === "complex" ? "complex" : "simple";
+}
+
 /** Longest intent kept, in code points. */
 export const LANE_INTENT_LIMIT = 500;
 

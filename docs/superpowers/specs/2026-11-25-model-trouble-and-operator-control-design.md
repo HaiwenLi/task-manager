@@ -503,9 +503,10 @@ Each decision, and the section that implements it:
   per-lane description lists are built from. The lane examples are the only store; nothing prints
   them until the deferred classifier exists (`taskctl lanes` was removed on 2026-11-29).
 - **A split child inherits its parent's declared lane.** The planner's `execution` choice stays an
-  execution choice and does not set the lane; the owner may redeclare lanes at bundle approval.
-  *(Not built: `childTaskFromPlan` derives the lane from the planner's `execution`, and the split
-  path records no example — §18, P18.)*
+  execution choice and does not set the lane; the owner may redeclare lanes at bundle approval (not
+  built). The split path records one lane example per published child (`applySplitPlan`,
+  `src/split.ts`), and a plan whose inherited lane is missing or unknown is refused with a request to
+  plan again.
 - Process rule: an agent that adds tasks on the owner's behalf must ask the owner for the lane before
   it adds the task.
 
@@ -534,7 +535,8 @@ One per item of §14:
   document keeps its time; a lifecycle verdict writes no document.
 - part 4: a lane without a terminal cannot be `quick` or `simple`, and the recorded source is `flag`,
   `terminal` or `script` as it happened; `taskctl lanes` is gone and the example log is untouched by
-  the removal; a split child inherits the parent's lane — *(not built yet, §18 P18)*.
+  the removal; a split child inherits the parent's lane, whatever execution the planner chose, and the
+  split records one example per published child.
 
 ### Gates and live checks
 
@@ -714,17 +716,14 @@ hold, and what the review removed was claims it could not carry.
 | P13 | Subscribe `SIGBREAK` on win32; state that window close and `taskkill` fall to the lock-TTL reconcile path. | §9 |
 | P14 | Bring the render check inside the stop contract (the two bounded waits already are). | §9 |
 | P15 | One channel to the worker: the rework note keeps its status line and stops carrying the verdict beside `rework.md`. | §11 |
-| P18 | A split child inherits its parent's declared lane, and the split path records an example. | §12 |
 | P19 | The cooldown/lease redesign the TRIZ lens asked for: per-(task, stage, model) refusal history, and a board-level epoch-fenced probe lease so one task's refusal cannot suppress an independent task's probe. Not in this round; the scoped evidence rule above removes the false verdict it was aimed at. | §4.2, §6 |
 
-**Landed since the review.** Five items, on 2026-11-29: P4, where the controller reads an acceptance
-anywhere in the run before it declares an outage, so an acceptance off the task's chain leaves the
-task deferred instead of stopping the run; P2, where `run` refuses to start beside a live watch lock
-and names its owner; P3, where the round count is anchored to the persisted record so a restart
-continues the owner's "three or four tries" instead of starting at round 0; P16, where a lane flag
-without a terminal may only be `complex` and the record carries the true source; and P17, where
-`taskctl lanes` is gone and the example log is the only store. The markers in §4.2, §6 and §12 are
-removed, and §13 carries the regressions for the first four.
+**Landed since the review.** The P16–P18 lane work and the model-trouble items above, on 2026-11-29:
+P4 (an acceptance anywhere is read before an outage), P2 (`run` refuses beside a live watch lock),
+P3 (the round count is anchored to the persisted record), P16 (a lane flag without a terminal may
+only be `complex`, and the record carries the true source), P17 (`taskctl lanes` is gone; the example
+log is the only store), and P18 (a split child inherits the parent's lane and the split path records
+an example). The markers in §4.2, §6 and §12 are removed, and §13 carries the regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

@@ -1331,6 +1331,9 @@ async function splitCommand(
   }
 
   const published = await applySplitPlan(tasksDir, plan);
+  if (published.laneExamplesFailed.length > 0) {
+    log(`${id}  lane example not recorded: ${published.laneExamplesFailed.join(", ")}`);
+  }
   await appendJournal(tasksDir, id, {
     stage: "split",
     event: "applied",

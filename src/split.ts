@@ -6,6 +6,8 @@ import { extractJson } from "./review.js";
 import { assertAcyclic } from "./scheduler.js";
 import { TaskStore } from "./task-store.js";
 import { serializeTaskFile, type DriftKind, type Task, type TaskExecution, type TaskVerify } from "./task-file.js";
+import { appendLaneExample, declaredLaneOf } from "./lanes.js";
+import { detectType, LANES, type ManagementLane } from "./intake.js";
 
 /**
  * Raised when a split plan cannot be made, read or published. Every refusal
@@ -39,6 +41,8 @@ export type SplitChild = {
 
 /** What every child takes from its parent. A plan may not lower any of it. */
 export type SplitInherited = {
+  /** The parent's declared lane; every child runs in it (design §12). */
+  lane: ManagementLane;
   risk: Task["risk"];
   humanCheck: boolean;
   tolerate: DriftKind[];
@@ -68,7 +72,13 @@ export type SplitPlan = {
 
 export type SplitContext = { parent: Task; spec: string; board: Task[]; model: string; now: Date };
 
-export type SplitApplyResult = { written: string[]; alreadyPresent: string[]; parentLinked: boolean };
+export type SplitApplyResult = {
+  written: string[];
+  alreadyPresent: string[];
+  parentLinked: boolean;
+  /** Children whose lane example could not be appended: evidence only, never a failed publication. */
+  laneExamplesFailed: string[];
+};
 
 const KEY_PATTERN = /^[a-z0-9][a-z0-9-]{0,23}$/;
 const ID_PATTERN = /^[0-9]+-[a-z0-9][a-z0-9-]*$/;
@@ -227,6 +237,10 @@ export function validateSplitPlan(plan: SplitPlan): void {
   if (children.some((child) => typeof child !== "object" || child === null)) {
     throw new SplitError("a child of the plan is not an object");
   }
+  const lane = (plan.inherited as Partial<SplitInherited> | undefined)?.lane;
+  if (!LANES.includes(lane as ManagementLane)) {
+    throw new SplitError(`the plan's inherited lane is ${String(lane)}, expected one of ${LANES.join(", ")}; plan again`);
+  }
   if (children.length < 2) throw new SplitError(`a split needs at least two children; the plan has ${children.length}`);
   if (children.length > MAX_SPLIT_CHILDREN) throw new SplitError(`a split may have at most ${MAX_SPLIT_CHILDREN} children; the plan has ${children.length}`);
 
@@ -283,6 +297,7 @@ export function validateSplitPlan(plan: SplitPlan): void {
 export function renderSplitPlan(plan: SplitPlan): string[] {
   const lines = [
     `parent  ${plan.parentId} · planned against definition ${plan.parentDigest.slice(0, 12)} · ${plan.createdAt}`,
+    `lane    ${plan.inherited.lane} (every child inherits it)`,
     `children ${plan.children.length}`,
   ];
   for (const child of plan.children) {
@@ -366,13 +381,29 @@ export async function applySplitPlan(
     }
   }
 
-  const result: SplitApplyResult = { written: [], alreadyPresent: [], parentLinked: linked };
+  const result: SplitApplyResult = { written: [], alreadyPresent: [], parentLinked: linked, laneExamplesFailed: [] };
   for (const child of plan.children) {
     if (byId.has(child.id)) {
       result.alreadyPresent.push(child.id);
     } else {
       await writeFile(join(tasksDir, `${child.id}.md`), serializeTaskFile(childTaskFromPlan(plan, child)), { encoding: "utf8", flag: "wx" });
       result.written.push(child.id);
+      // Evidence for the later lane classifier, one line per child that landed
+      // here (design §12). Best-effort, like `add`: a failed append loses that
+      // one example and never undoes a published child.
+      try {
+        await appendLaneExample(tasksDir, {
+          id: child.id,
+          at: new Date().toISOString(),
+          lane: plan.inherited.lane,
+          type: detectType(`${child.title}\n${child.body}`),
+          title: child.title,
+          intent: child.body,
+          criteria: child.criteria.length,
+        });
+      } catch {
+        result.laneExamplesFailed.push(child.id);
+      }
     }
     // Where this child came from, for whoever reads the board later.
     await mkdir(join(tasksDir, child.id), { recursive: true });
@@ -430,6 +461,9 @@ function withIntegrationSection(description: string, plan: SplitPlan): string {
 /** A child exactly as the plan writes it: `open`, gated by its parent, inheriting what it may not lower. */
 function childTaskFromPlan(plan: SplitPlan, child: SplitChild): Task {
   const inherited = plan.inherited;
+  // The lane is the parent's (design §12): the planner's `execution` is an
+  // execution choice and does not set it, and only `complex` is a complex task.
+  const complexity: Task["complexity"] = inherited.lane === "complex" ? "complex" : "simple";
   return {
     id: child.id,
     title: child.title,
@@ -439,7 +473,7 @@ function childTaskFromPlan(plan: SplitPlan, child: SplitChild): Task {
     ...(inherited.effort === undefined ? {} : { effort: inherited.effort }),
     ...(child.acceptance === undefined ? {} : { acceptance: child.acceptance }),
     criteria: [...child.criteria],
-    complexity: child.execution === "continuous" ? "simple" : "complex",
+    complexity,
     execution: child.execution,
     risk: inherited.risk,
     ...(inherited.workdir === undefined ? {} : { workdir: inherited.workdir }),
@@ -448,7 +482,7 @@ function childTaskFromPlan(plan: SplitPlan, child: SplitChild): Task {
     parentId: plan.parentId,
     humanCheck: inherited.humanCheck,
     tolerate: [...inherited.tolerate],
-    quick: false,
+    quick: inherited.lane === "quick",
     verify: child.verify,
     renderTargets: [...child.renderTargets],
     reviewRounds: 0,
@@ -471,6 +505,7 @@ async function readApplied(tasksDir: string, id: string): Promise<{ planDigest?:
 
 function inheritedFrom(parent: Task): SplitInherited {
   return {
+    lane: declaredLaneOf(parent),
     risk: parent.risk,
     humanCheck: parent.humanCheck,
     tolerate: [...parent.tolerate],
