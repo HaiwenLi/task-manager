@@ -29,7 +29,7 @@
 | **P8** | 护栏拒绝只有一份记录；watch 从记录时间冷却 | `tests/guard-refusals.test.ts`、`tests/budget-guard.test.ts:645` 起（watch 从记录冷却） | ✅ `live-phase2.ps1` 离线段 | 🆓 未授权模型 `run` 写记录 → 短时 `watch` 无 `claimed` |
 | **P9** | 只派发推迟的一轮不算 pass 进展 | `tests/outage.test.ts:162` | ❌ | 🆓 同 P3 的假模型场景：全程推迟的 `run` 不应因 pass 预算耗尽而退出 |
 | **P10** | `run --batch` 因推迟停下 → 退出 4 | `tests/outage.test.ts:590` | ✅ `live-phase2.ps1` 离线段（探针模型 `taskctl-probe/nonexistent-model-xyz` 触发 deferral，非预写窗口） | 🆓 预写 `model-wait.json` **不会**得到退出 4（批次校验先退出 1）；真证据要靠执行中写入 deferral |
-| **P11** | 改链清掉旧推迟窗口，立即重派 | `tests/batch.test.ts:126`、`tests/outage.test.ts:215` | 🟡 `live-phase2.ps1` 离线段（只断言旧窗口被清掉 + 护栏拒、无 `claimed`） | 🆓 若要「立即领取」真证据：用探针模型或花额度跑一轮 |
+| **P11** | 改链清掉旧推迟窗口，立即重派 | `tests/batch.test.ts:126`、`tests/outage.test.ts:215` | ✅ `live-phase2.ps1` 离线段（探针模型 + 旧链 `model-wait`，断言 `claimed`） | |
 | **P12** | `stop --now --task <id>` 只停那一个 attempt | `tests/stop-cli.test.ts:135`、`:157` | ❌ | 💸 需要那个任务真的在跑；可在 `live-stop.ps1` 里把现有 board 级 stop 扩一项 task 级 |
 | **P13** | Windows 订阅 `SIGBREAK`（Ctrl-Break，149） | `tests/stop.test.ts:172`（`processSignalSource`） | ❌ | 🖐 需要控制台里真的按 Ctrl-Break（脚本无法合成），列为手工步骤 |
 | **P14** | 渲染检查可取消，取消要确认进程树 | `tests/render-execution.test.ts`、`tests/lanes.test.ts` | ❌ | 💸 需要 Chrome + 一次真实回合；在 `live-stop.ps1` 里加一项渲染任务 |

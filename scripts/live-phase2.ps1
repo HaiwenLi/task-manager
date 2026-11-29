@@ -266,8 +266,13 @@ try {
   if (-not $p8Watch.WaitForExit(60000)) { Stop-Process -Id $p8Watch.Id -Force }
 }
 
-# 护栏会拒掉的模型：只验证旧推迟窗口被清掉，不启动会话、不花额度。
-$p11 = New-CheckProject "check-p11" @{ model = "zhipuai/glm-5.3" }
+# 与 P10 同一探针：旧链上的推迟窗口应在第一次领取时被清掉（不等 nextAt）。
+$p11 = New-CheckProject "check-p11" @{
+  model = "taskctl-probe/nonexistent-model-xyz"
+  allowedModels = @("taskctl-probe/nonexistent-model-xyz")
+  modelRounds = 2
+  modelCooldownMs = 30000
+}
 Write-SimpleTask (Join-Path $p11.Tasks "001-a.md") "001-a"
 New-Item -ItemType Directory -Force -Path (Join-Path $p11.Tasks "001-a") | Out-Null
 $p11Future = (Get-Date).AddMinutes(5).ToString("o")
@@ -277,16 +282,19 @@ $p11Now = (Get-Date).ToString("o")
   stage = "worker"
   rounds = 1
   firstRefusedAt = $p11Now
-  refusals = @(@{ model = "zhipuai/glm-4-flash"; at = $p11Now; reason = "old chain"; source = "turn" })
-  chain = @("zhipuai/glm-4-flash")
+  refusals = @(@{ model = $Model; at = $p11Now; reason = "old chain"; source = "turn" })
+  chain = @($Model)
   nextAt = $p11Future
   updatedAt = $p11Now
 } | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $p11.Tasks "001-a\model-wait.json") -Encoding utf8
 $p11Run = Invoke-TaskctlAt $p11.Root "run-chain-replaced" "run --batch 001-a --config taskctl.json"
+$p11Text = ($p11Run.Out + "`n" + $p11Run.Err).Trim()
 $p11Log = Read-RunLogAt $p11.Tasks "001-a"
-$waitGone = -not (Test-Path (Join-Path $p11.Tasks "001-a\model-wait.json"))
-Add-Check "P11 clears a stale deferral when the chain changes" ($waitGone -and $p11Run.Code -eq 1 -and -not $p11Log.Contains("[001-a] claimed")) "wait cleared: $waitGone; exit $($p11Run.Code); log: $p11Log"
+# 旧链窗口若仍生效，批次校验会先退出 1；进入 run 并 claimed 说明窗口被换掉（新 deferral 会再写回文件）。
+$p11Ok = $p11Log.Contains("[001-a] claimed") -and $p11Run.Code -eq 4 -and -not $p11Text.Contains("invalid batch selection")
+Add-Check "P11 clears a stale deferral and claims on the new chain" $p11Ok "exit $($p11Run.Code); $p11Text; log: $p11Log"
 
+$offlineFailed = @($checks | Where-Object { $_.Result -eq "FAIL" }).Count
 if (-not $Live) {
   $offlineCode = Finish-Checks "LIVE PHASE 2 (offline checks)"
   if ($offlineCode -ne 0) { exit $offlineCode }
@@ -294,6 +302,10 @@ if (-not $Live) {
   Write-Host "未加 -Live，零派发检查已通过。花额度真跑："
   Write-Host "  pwsh -File scripts/live-phase2.ps1 -Live"
   exit 0
+}
+if ($offlineFailed -gt 0) {
+  $blockCode = Finish-Checks "LIVE PHASE 2 (offline checks)"
+  exit $blockCode
 }
 
 # --- 1. run --batch a,b：跨任务 session 复用与 run 入口的逐任务证据 ---
