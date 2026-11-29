@@ -189,20 +189,27 @@ The verdict is scoped to the task's own chain and to one controller:
   `src/budget.ts`). Before anything is claimed, the budget guard judges every model the attempt may
   run on: the worker chain of that task, the reviewer chain, and, for a role whose chain is empty,
   the backend's default model. `run`, `watch` and `retry --review-only` run that judgement first. A
-  model that costs money per token, or whose cost the backend does not report, is refused unless the
-  owner has allowed it in `taskctl.json` (`allowedModels`, `allowedProviders`, `allowPaidModels`,
-  `maxCostPerMillion`). `taskctl models` prints every verdict before anything runs, and exits 1 when
-  one is refused. A task the guard refuses is not a refusal in the sense of §6: no session starts and
-  no model is asked.
+  model that costs money per token, or whose cost the backend does not report, is not dispatched
+  unless the owner has allowed it in `taskctl.json` (`allowedModels`, `allowedProviders`,
+  `allowPaidModels`, `maxCostPerMillion`). `taskctl models` prints every verdict before anything
+  runs, and exits 1 when one is refused. A task the guard refuses is not a refusal in the sense of
+  §6: no session starts and no model is asked.
 - The system never adds a model to a chain, and never dispatches a task to a model the guard has not
   allowed. A paid fallback is used only when the owner has put it into the chain and allowed it in
   `taskctl.json` (§10, decision 5). The guard enforces that decision, and its verdict line tells the
   owner when a model may be billed per token.
-- *Known cost of the judgement as built.* The guard judges every model the attempt may run on, and
-  one unauthorized or unverifiable model therefore refuses the whole task — including a task whose
-  head is allowed. An ordered effective chain (owner authorization valid without a fresh catalogue,
-  verified-free models dispatchable, cost-capped ones still needing a fresh price) is not built
-  (§18, P5).
+- *Call.* The guard compiles an **ordered effective dispatch chain** for each role, and a task runs on
+  it: every entry is judged, an entry the guard will not allow is excluded and shown (an event line
+  and, on a hand-run `taskctl models`, its own verdict) and never dispatched, and the allowed entries
+  keep their relative order. A refused tail therefore does not refuse a safe head, and a refused
+  entry in the middle does not block the allowed ones after it. The task is refused — the guard's
+  `refused` outcome — only when no authorized candidate remains for the worker or the reviewer. The
+  `free`/`paid`/`unknown` classification and the allow-lists are unchanged, and so is the fail-closed
+  read; one thing is added to it: an entry the owner has authorized **exactly** — `allowedModels`
+  names it, `allowedProviders` names its provider, or `allowPaidModels` covers cost — stays
+  dispatchable when the catalogue cannot be read, because a control-plane outage cannot invalidate
+  "run this model". A `maxCostPerMillion` decision is not exact: it needs a fresh price, which the
+  failed read did not provide (§18, P5).
 
 ## 6. A refusal
 
@@ -568,7 +575,9 @@ One per item of §14:
   one; a refusal that mentions an allowance gets no event branch and no pause of its own; the watch
   queue cools a task from the board's guard record, including a refusal this queue never saw; a pass
   that only dispatched a deferral is not counted against the run's pass budget; a deferral written on
-  a chain the owner replaced is not honoured, and the record is dropped.
+  a chain the owner replaced is not honoured, and the record is dropped; an unauthorized tail (or a
+  refused entry in the middle) is excluded from dispatch while the authorized entries run, and an
+  exact owner authorization survives an unreadable catalogue.
 
 ### Gates and live checks
 
@@ -736,7 +745,6 @@ hold, and what the review removed was claims it could not carry.
 
 | # | What is still to build | Where the rule is written |
 |---|---|---|
-| P5 | An ordered effective dispatch chain: owner authorization stays valid without a fresh catalogue; an unauthorized tail does not refuse a safe head. | §5 |
 | P19 | The cooldown/lease redesign the TRIZ lens asked for: per-(task, stage, model) refusal history, and a board-level epoch-fenced probe lease so one task's refusal cannot suppress an independent task's probe. Not in this round; the scoped evidence rule above removes the false verdict it was aimed at. | §4.2, §6 |
 
 **Landed since the review.** The P16–P18 lane work, the model-trouble items above, and the Windows
@@ -752,9 +760,11 @@ example), and P6 (the chain walk is the attempt's memory; no `models.json` is wr
 older version left is ignored), P7 (the quota branch is gone: a refusal switches models at once,
 whatever it says, and `src/dispatch.ts` with it), P8 (the guard's refusal has one store: the
 watch queue reads `.taskctl/guard-refusals.json` and keeps no memory of its own), P9 (a pass
-whose every dispatch was a deferral is not progress for the pass budget), and P11 (a deferral names
-the chain it was written on; editing the chain clears the ones whose chain changed). The markers in
-§4.2, §6, §9, §11 and §12 are removed, and §13 carries the regressions.
+whose every dispatch was a deferral is not progress for the pass budget), P11 (a deferral names
+the chain it was written on; editing the chain clears the ones whose chain changed), and P5 (the
+guard compiles an ordered effective chain: an excluded entry is never dispatched, an exact owner
+authorization survives an unreadable catalogue, and only a role with no candidate refuses the
+task). The markers in §4.2, §6, §9, §11 and §12 are removed, and §13 carries the regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

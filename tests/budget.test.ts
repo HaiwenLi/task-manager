@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { AgentAdapter, CatalogueModel } from "../src/adapters/types.js";
 import {
-  baseRef, CATALOGUE_TIMEOUT_MS, catalogueOf, checkModels, classify, defaultRefOf, judgeRefs,
+  baseRef, CATALOGUE_TIMEOUT_MS, catalogueOf, classify, defaultRefOf, effectiveChain, judgeRefs,
   newGuardState, noteReported, policyOf, renderVerdicts, resetGuardState, reviewerModels, workerModels,
 } from "../src/budget.js";
 import type { Task } from "../src/task-file.js";
@@ -55,57 +55,88 @@ describe("budget guard", () => {
     expect(workerModels(cfg, task)).toEqual(["cfg/two"]);
     expect(reviewerModels(cfg)).toEqual(["cfg/review"]);
   });
-  it("answers nothing when the adapter cannot list models", async () => {
-    expect(await checkModels(cfg, {} as AgentAdapter, { worker: ["zen/p"], reviewer: [] })).toEqual([]);
+  it("passes a declared chain through when the adapter cannot list models", async () => {
+    expect(await effectiveChain(["zen/p#high"], {}, {} as AgentAdapter)).toEqual({ models: ["zen/p#high"], excluded: [], refused: false });
     expect(await judgeRefs(["zen/p"], {}, {} as AgentAdapter)).toEqual([]);
     expect(classify("zen/p", null, {}).allowed).toBe(true);
   });
-  it("refuses paid and unknown models and keeps a disabled one out", async () => {
-    const state = newGuardState(1_000);
-    const refused = await checkModels(cfg, adapterOf(catalogue), { worker: ["plan/m#high", "zen/p", "kimi/k"], reviewer: ["plan/m"] }, state);
-    expect(refused.map((v) => v.ref).sort()).toEqual(["kimi/k", "zen/p"]);
-    expect(refused[0].reason).toBeTruthy();
+  it("keeps the authorized entries in order and excludes the rest", async () => {
+    const chain = await effectiveChain(["plan/m#high", "zen/p", "kimi/k"], {}, adapterOf(catalogue), newGuardState(1_000));
+    // The dispatcher's form is kept: a variant is the same model at another effort.
+    expect(chain.models).toEqual(["plan/m#high"]);
+    expect(chain.excluded.map((v) => v.ref)).toEqual(["zen/p", "kimi/k"]);
+    expect(chain.refused).toBe(false);
+    expect(chain.excluded[0].reason).toBeTruthy();
+  });
+  it("keeps the entries after an excluded one, in their relative order", async () => {
+    const catalogueWithAnother = [free, paid, entry("plan/n", [{ input: 0, output: 0 }])];
+    const chain = await effectiveChain(["zen/p", "plan/m", "plan/n"], {}, adapterOf(catalogueWithAnother), newGuardState(1_000));
+    expect(chain.models).toEqual(["plan/m", "plan/n"]);
+    expect(chain.excluded.map((v) => v.ref)).toEqual(["zen/p"]);
+  });
+  it("refuses a role only when no authorized entry remains", async () => {
+    const chain = await effectiveChain(["zen/p", "kimi/k"], {}, adapterOf(catalogue), newGuardState(1_000));
+    expect(chain).toMatchObject({ models: [], refused: true });
+    expect(chain.excluded.map((v) => v.ref)).toEqual(["zen/p", "kimi/k"]);
   });
   it("judges the backend default when a chain is empty", async () => {
-    const refused = await checkModels(cfg, adapterOf(catalogue, "zen/p"), { worker: [], reviewer: [] }, newGuardState(1_000));
-    expect(refused.map((v) => v.ref)).toEqual(["zen/p"]);            // judged once even though both chains are empty
-  });
-  it("does not judge the worker side of a review-only recovery", async () => {
-    expect(await checkModels(cfg, adapterOf(catalogue, "zen/p"), { reviewer: ["plan/m"] }, newGuardState(1_000))).toEqual([]);
+    expect(await effectiveChain([], {}, adapterOf(catalogue, "zen/p"), newGuardState(1_000)))
+      .toMatchObject({ models: [], refused: true, excluded: [{ ref: "zen/p" }] });
+    expect(await effectiveChain([], {}, adapterOf(catalogue, "plan/m"), newGuardState(1_000)))
+      .toEqual({ models: [], excluded: [], refused: false });
   });
   it("refuses with a named reason when the backend default cannot be read", async () => {
-    const refused = await checkModels(cfg, adapterOf(catalogue, null), { worker: [], reviewer: [] }, newGuardState(1_000));
-    expect(refused).toMatchObject([{ ref: "(backend default)", costClass: "unknown", reason: "后端默认模型无法确认" }]);
+    const chain = await effectiveChain([], {}, adapterOf(catalogue, null), newGuardState(1_000));
+    expect(chain.excluded).toMatchObject([{ ref: "(backend default)", costClass: "unknown", reason: "后端默认模型无法确认" }]);
+    expect(chain.refused).toBe(true);
   });
-  it("gives up on a catalogue that never answers, and does not remember the timeout", async () => {
-    const state = newGuardState(200);
-    let hang = true;
-    const once = { ...adapterOf([]), modelCatalog: () => hang ? (hang = false, new Promise<never>(() => {})) : Promise.resolve(catalogue) };
-    const refused = await checkModels(cfg, once, { worker: ["plan/m"] }, state);
-    expect(refused.map((v) => v.ref)).toEqual(["plan/m"]);
-    expect(refused[0].reason).toContain("模型目录读不到");
-    expect(await checkModels(cfg, once, { worker: ["plan/m"] }, state)).toEqual([]);
+  it("keeps an exactly authorized entry runnable when the catalogue cannot be read", async () => {
+    const state = newGuardState(1_000);
+    const named = await effectiveChain(["zen/p"], { allowedModels: ["zen/p"] }, adapterOf([]), state);
+    expect(named).toMatchObject({ models: ["zen/p"], excluded: [], refused: false });
+    // The line says why it was let through on a read the guard could not make.
+    expect(renderVerdicts(await judgeRefs(["zen/p"], { allowedModels: ["zen/p"] }, adapterOf([]), state)))
+      .toContain("按 allowedModels 点名 放行");
+  });
+  it("honours a named provider and the paid blanket without a catalogue, but not a cost cap", async () => {
+    expect((await effectiveChain(["kimi/k"], { allowedProviders: ["kimi"] }, adapterOf([]), newGuardState(1_000))).models).toEqual(["kimi/k"]);
+    expect((await effectiveChain(["zen/p"], { allowPaidModels: true }, adapterOf([]), newGuardState(1_000))).models).toEqual(["zen/p"]);
+    // A cap needs a price: a read that failed did not supply one.
+    expect(await effectiveChain(["zen/p"], { maxCostPerMillion: 100 }, adapterOf([]), newGuardState(1_000)))
+      .toMatchObject({ models: [], refused: true });
+    // And an entry nobody authorized stays refused.
+    expect(await effectiveChain(["zen/p"], {}, adapterOf([]), newGuardState(1_000)))
+      .toMatchObject({ models: [], refused: true });
   });
   it("forgets a catalogue fetch that failed", async () => {
     let fail = true;
     let calls = 0;
     const flaky = { ...adapterOf(catalogue), modelCatalog: async () => { calls++; if (fail) { fail = false; throw new Error("service unreachable"); } return catalogue; } };
     const state = newGuardState(1_000);
-    expect((await checkModels(cfg, flaky, { worker: ["plan/m"] }, state))[0].reason).toContain("模型目录读不到");
-    expect(await checkModels(cfg, flaky, { worker: ["plan/m"] }, state)).toEqual([]);
+    expect((await effectiveChain(["plan/m"], {}, flaky, state)).excluded[0]!.reason).toContain("模型目录读不到");
+    expect((await effectiveChain(["plan/m"], {}, flaky, state)).models).toEqual(["plan/m"]);
     expect(calls).toBe(2);
+  });
+  it("gives up on a catalogue that never answers, and does not remember the timeout", async () => {
+    const state = newGuardState(200);
+    let hang = true;
+    const once = { ...adapterOf([]), modelCatalog: () => hang ? (hang = false, new Promise<never>(() => {})) : Promise.resolve(catalogue) };
+    const refused = await effectiveChain(["plan/m"], {}, once, state);
+    expect(refused.models).toEqual([]);
+    expect(refused.excluded[0]!.reason).toContain("模型目录读不到");
+    expect((await effectiveChain(["plan/m"], {}, once, state)).models).toEqual(["plan/m"]);
   });
   it("forgets a backend default that could not be read", async () => {
     let fail = true;
     const flaky = { ...adapterOf(catalogue), defaultModelRef: async () => { if (fail) { fail = false; throw new Error("service unreachable"); } return "plan/m"; } };
     const state = newGuardState(1_000);
-    expect((await checkModels(cfg, flaky, { worker: [] }, state))[0].ref).toBe("(backend default)");
-    expect(await checkModels(cfg, flaky, { worker: [] }, state)).toEqual([]);
+    expect((await effectiveChain([], {}, flaky, state)).excluded[0]!.ref).toBe("(backend default)");
+    expect((await effectiveChain([], {}, flaky, state)).models).toEqual([]);
   });
   it("does not take an empty catalogue for truth", async () => {
-    const refused = await checkModels(cfg, adapterOf([]), { worker: ["plan/m"] }, newGuardState(1_000));
-    expect(refused.map((v) => v.ref)).toEqual(["plan/m"]);
-    expect(refused[0].reason).toContain("模型目录是空的");
+    const chain = await effectiveChain(["plan/m"], {}, adapterOf([]), newGuardState(1_000));
+    expect(chain.models).toEqual([]);
+    expect(chain.excluded[0]!.reason).toContain("模型目录是空的");
   });
   it("judges every ref once, allowed or not", async () => {
     const verdicts = await judgeRefs(["plan/m#high", "zen/p", "zen/p", "nope/x"], {}, adapterOf(catalogue), newGuardState(1_000));
@@ -175,11 +206,11 @@ describe("budget guard", () => {
     const noDefault = { modelCatalog: async () => catalogue } as unknown as AgentAdapter;
     expect(await defaultRefOf(noDefault)).toBeNull();
     // An empty chain on an adapter that cannot name the default: unconfirmed, so refused.
-    expect((await checkModels(cfg, noDefault, { worker: [] }, newGuardState(1_000))).map((v) => v.ref)).toEqual(["(backend default)"]);
+    expect((await effectiveChain([], {}, noDefault, newGuardState(1_000))).excluded.map((v) => v.ref)).toEqual(["(backend default)"]);
   });
 
   it("answers every ref it was asked about, once, when it fails closed", async () => {
-    const refused = await checkModels(cfg, adapterOf([]), { worker: ["plan/m#high", "zen/p"], reviewer: ["plan/m"] }, newGuardState(1_000));
+    const refused = (await effectiveChain(["plan/m#high", "zen/p"], {}, adapterOf([]), newGuardState(1_000))).excluded;
     expect(refused.map((v) => v.ref)).toEqual(["plan/m", "zen/p"]);
     for (const verdict of refused) {
       expect(verdict).toStrictEqual({
@@ -189,7 +220,7 @@ describe("budget guard", () => {
     }
     // The first 200 characters of the error, never more.
     const long = { ...adapterOf(catalogue), modelCatalog: async () => { throw new Error(`x${"y".repeat(500)}z`); } };
-    const reason = (await checkModels(cfg, long, { worker: ["plan/m"] }, newGuardState(1_000)))[0].reason ?? "";
+    const reason = (await effectiveChain(["plan/m"], {}, long, newGuardState(1_000))).excluded[0]!.reason ?? "";
     expect(reason).toMatch(/^模型目录读不到（xy{199}）$/);
   });
 
@@ -208,11 +239,11 @@ describe("budget guard", () => {
   });
 
   it("does not refuse a backend default that may run", async () => {
-    expect(await checkModels(cfg, adapterOf(catalogue, "plan/m"), { worker: [] }, newGuardState(1_000))).toEqual([]);
+    expect(await effectiveChain([], {}, adapterOf(catalogue, "plan/m"), newGuardState(1_000))).toMatchObject({ models: [], excluded: [], refused: false });
     expect(await judgeRefs([], {}, adapterOf(catalogue, "plan/m"), newGuardState(1_000))).toMatchObject([{ ref: "plan/m", allowed: true }]);
     // The default is judged as if it were in the chain: once, beside the refs that were asked about.
-    expect((await checkModels(cfg, adapterOf(catalogue, "zen/p"), { worker: ["zen/p#high"], reviewer: [] }, newGuardState(1_000))).map((v) => v.ref)).toEqual(["zen/p"]);
-    expect(await checkModels(cfg, adapterOf(catalogue, "zen/p"), { worker: ["plan/m"] }, newGuardState(1_000))).toEqual([]);
+    expect((await effectiveChain(["zen/p#high"], {}, adapterOf(catalogue, "zen/p"), newGuardState(1_000))).excluded.map((v) => v.ref)).toEqual(["zen/p"]);
+    expect(await effectiveChain(["plan/m"], {}, adapterOf(catalogue, "zen/p"), newGuardState(1_000))).toMatchObject({ models: ["plan/m"], refused: false });
   });
 
   it("gives up on a backend default that never answers, and does not remember the timeout", async () => {
@@ -226,12 +257,12 @@ describe("budget guard", () => {
   it("turns an unexpected error into a refusal with a named reason instead of throwing", async () => {
     // An adapter whose catalogue is not a list at all.
     const broken = { ...adapterOf(catalogue), modelCatalog: async () => ({ no: "list" }) as unknown as CatalogueModel[] };
-    const refused = await checkModels(cfg, broken, { worker: ["plan/m"] }, newGuardState(1_000));
+    const refused = (await effectiveChain(["plan/m"], {}, broken, newGuardState(1_000))).excluded;
     expect(refused).toMatchObject([{ ref: "plan/m", costClass: "unknown", enabled: null, variants: [], allowed: false }]);
     expect(refused[0].reason).toMatch(/^护栏无法判定（.+）$/);
     // A sync throw inside the adapter is a failed read, not a crash.
     const throwing = { ...adapterOf(catalogue), modelCatalog: (() => { throw new Error("boom"); }) as unknown as AgentAdapter["modelCatalog"] };
-    expect((await checkModels(cfg, throwing, { worker: ["plan/m"] }, newGuardState(1_000)))[0].reason).toBe("模型目录读不到（boom）");
+    expect((await effectiveChain(["plan/m"], {}, throwing, newGuardState(1_000))).excluded[0]!.reason).toBe("模型目录读不到（boom）");
   });
 
   it("collects the whole chain a role may run on, the task's own model first", () => {
@@ -274,9 +305,9 @@ describe("budget guard", () => {
     await judgeRefs(["plan/m"], {}, byDirectory, state, free);
     expect(asked).toEqual([free, paid]);
 
-    // `checkModels` takes the directory from the configuration it judges: the task's own workdir.
-    expect(await checkModels({ ...cfg, workdir: paid }, byDirectory, { worker: ["plan/m"] }, state)).toMatchObject([{ ref: "plan/m", allowed: false }]);
-    expect(await checkModels({ ...cfg, workdir: free }, byDirectory, { worker: ["plan/m"] }, state)).toEqual([]);
+    // The caller asks in the directory the session would run in: the task's own workdir.
+    expect((await effectiveChain(["plan/m"], {}, byDirectory, state, paid)).excluded).toMatchObject([{ ref: "plan/m", allowed: false }]);
+    expect(await effectiveChain(["plan/m"], {}, byDirectory, state, free)).toMatchObject({ models: ["plan/m"] });
     expect(asked).toEqual([free, paid]);
   });
 
@@ -297,11 +328,11 @@ describe("budget guard", () => {
       },
     };
     const state = newGuardState(1_000);
-    expect((await checkModels({ ...cfg, workdir: free }, flaky, { worker: ["plan/m"] }, state))[0].reason).toContain("模型目录读不到");
+    expect((await effectiveChain(["plan/m"], {}, flaky, state, free)).excluded[0]!.reason).toContain("模型目录读不到");
     // The other directory is asked once and remembered, while the first is asked again.
-    expect(await checkModels({ ...cfg, workdir: paid }, flaky, { worker: ["plan/m"] }, state)).toEqual([]);
-    expect(await checkModels({ ...cfg, workdir: free }, flaky, { worker: ["plan/m"] }, state)).toEqual([]);
-    expect(await checkModels({ ...cfg, workdir: paid }, flaky, { worker: ["plan/m"] }, state)).toEqual([]);
+    expect(await effectiveChain(["plan/m"], {}, flaky, state, paid)).toMatchObject({ models: ["plan/m"] });
+    expect(await effectiveChain(["plan/m"], {}, flaky, state, free)).toMatchObject({ models: ["plan/m"] });
+    expect(await effectiveChain(["plan/m"], {}, flaky, state, paid)).toMatchObject({ models: ["plan/m"] });
     expect(asked).toEqual([free, paid, free]);
 
     // The backend's default is kept per directory too: the paid model in one, the free one in the other.

@@ -103,6 +103,8 @@ npx tsx src/main.ts <子命令> [参数]
 
 这样配置之后，护栏只放行这个 provider 的免费和成本未知的模型：别的 provider 的免费模型、任何按量计费的模型（包括同名的按量孪生，如 `zhipuai/glm-5.3`）、以及别的 provider 里目录不报成本、又没被 `allowedModels` 点名的模型，一律拒绝——要用套餐之外的模型，把它写进 `modelChain`，再按它的成本放行：**免费**模型只认 provider——把它的 provider 加进 `allowedProviders`（`allowedModels` 对免费模型不起作用）；**按量计费**的模型用 `allowedModels` 点名，或开 `allowPaidModels`，或把 `maxCostPerMillion` 提到不低于它的单价（`allowedProviders` 放行不了按量模型）；目录不报成本的模型，`allowedModels` 或 `allowedProviders` 点到一个就行。跑之前先用 `taskctl models` 看一遍判定。
 
+**被拒的条目只从派发链里剔掉，不牵连整条链**（2026-11-29）：每个尝试先把任务的 worker 链和复核链逐条判定，再排出一条**有效链**——放行的条目按原顺序保留，被拒的剔除并打印一行 `budget-excluded`（`taskctl models` 里也有它的判定行），**绝不派发**。链首被拒、后面还有放行的条目，就用后面的；中间被拒，后面的照样是回退候选；只有某一角色一个放行条目都不剩时，任务才按原来的 `refused` 处理（不领取、不写任务目录、退出码仍是 1）。同一次「目录读不到」里，**所有者点过名的授权仍然有效**：`allowedModels` 点名该模型、`allowedProviders` 点名它的 provider、或开了 `allowPaidModels`，这条就照常可派发；只靠 `maxCostPerMillion` 的授权不算——它需要一份新鲜的报价，读不到就不能放行。
+
 ## 任务文件
 
 `tasks/<id>.md` = YAML frontmatter + Markdown 正文（正文即任务描述，会原样进 agent 提示词）：
@@ -216,7 +218,7 @@ taskctl add --complex "<意图>"   澄清会话出 spec + criteria；complex 停
 taskctl spec --task <id>    看稿
 taskctl split --task <id> [--apply]   把 draft 的复杂任务拆成子任务并整合；加 --apply 才发布
 taskctl answer --task <id> --file <answers.md>   回答 questions.md（needs-information 时）
-taskctl models --config taskctl.json   开跑之前看预算护栏的判定，有模型被拒就退出码 1
+taskctl models --config taskctl.json   开跑之前看预算护栏的判定：逐条列出，有模型被拒就退出码 1（实际派发只走放行的条目，见上）
 taskctl approve --task <id> 签字 → open
 taskctl run                 并发执行 → 验收命令 → 独立复核 → done / 返工 / 等放行
 taskctl run --batch C,B,A   严格按给定顺序跑连续批次；每项仍独立领取、验收、留证；因模型窗口推迟而停在半途时打印下次时间并退出 4（未跑完）
@@ -374,7 +376,7 @@ provider 拒绝（429 / 配额 / 鉴权 / 5xx / `no-route` 等，即 adapter 标
   - 哪里都没有回合成功：这是模型不可用。任务原样留在 `open`、`retries` 不动，整次 `run` 或 `watch` 停下并打印报告（每个模型的原因——后端自己的原话，几轮、多久、还在等的任务），退出码 **3**。改好 `modelChain`（需要的话补上 `allowedModels`，先用 `taskctl models` 看判定）后直接再跑一次 `taskctl run`（或 `taskctl watch`），所有等待的任务自动继续，不需要逐个 `retry`。
 - 「成功过一个回合」指 worker 回合退出码为 0，或 reviewer 的回合不是 provider 拒绝且有自己的会话（哪怕它崩了、没给出判决）；超时的复核回合（照旧 park）和退出码非 0 的 worker 回合不算。证据按模型记在这一次执行里，不落盘，也从不读共享冷却表——那张表每个模型只有一条，会被最近一次拒绝覆盖。
 - 同一次执行里轮次用尽的任务不会再被提供；轮次和第一次被拒的时间记在推迟记录里、跨进程累计，所以停掉再启动一个新的 `run` / `watch` 会接着上一轮的计数走，不会退回第 0 轮。手工 `taskctl retry`（对被推迟而仍是 `open` 的任务也适用）不归档推迟记录：它保留已经记下的最早可领取时间，把轮次和第一次被拒的时间清零——这次 `retry` 买到全新的一轮 `modelRounds`；共享冷却表照旧不清，刚拒绝过的模型不会被立刻再撞。
-- **预算护栏的拒绝不是这里的拒绝。** 护栏判定的是「这个模型要不要花钱」，被拒的任务没有会话启动、没有模型被问，所以不开始一轮、不写推迟记录、也不算证据。`run` 对它只提供一次，照常打印护栏原话并以退出码 1 结束；`watch` 五分钟内不再拿它，批次在它那里停下。被拒的任务记在 `.taskctl/guard-refusals.json`——这是**唯一**的存放处：`watch` 的五分钟从记录里的判定时间算起，自己也就不再记一份，所以另一个控制器记下的拒绝同样能让这里先绕过它；判断放行后条目即删。`taskctl status --stuck` 据此列出它。推迟在调度器里是护栏之外的**第二重**排除：两者都不算进展，都等到各自的时间为止。两种等待并不一样——推迟会让 `run` 等一等再试，因为 provider 的拒绝会过去；护栏的拒绝不会，因为读到的目录在进程存活期间不会变。
+- **预算护栏的拒绝不是这里的拒绝。** 护栏判定的是「这个模型要不要花钱」，被拒的任务没有会话启动、没有模型被问，所以不开始一轮、不写推迟记录、也不算证据。只有某一角色**一个放行条目都不剩**时，任务才这样被拒；个别条目被拒只是从有效派发链里剔掉（打印一行 `budget-excluded`，绝不派发），任务在剩下的条目上照常运行。`run` 对整条链都不可用的任务只提供一次，照常打印护栏原话并以退出码 1 结束；`watch` 五分钟内不再拿它，批次在它那里停下。被拒的任务记在 `.taskctl/guard-refusals.json`——这是**唯一**的存放处：`watch` 的五分钟从记录里的判定时间算起，自己也就不再记一份，所以另一个控制器记下的拒绝同样能让这里先绕过它；判断放行后条目即删。`taskctl status --stuck` 据此列出它。推迟在调度器里是护栏之外的**第二重**排除：两者都不算进展，都等到各自的时间为止。两种等待并不一样——推迟会让 `run` 等一等再试，因为 provider 的拒绝会过去；护栏的拒绝不会，因为读到的目录在进程存活期间不会变。
 - 复核阶段同理：reviewer 被拒不花任何额度，也不重放 worker 的工作和验收。窗口一到，控制器自己对保留下来的证据只跑复核（`review-pending.json` 与它的摘要门）；`modelRounds` 轮之后由控制器按同一条证据规则决定——留给人（`blocked` + `review-pending.json`），或按模型不可用停下并保留证据。reviewer **超时不是拒绝**，保持今天的 park（`blocked` + `review-pending.json`，`taskctl retry --review-only` 恢复）；**崩溃也不是拒绝**，保持今天的处理：判不出来转 `awaiting-human`。复核阶段的轮次单独计数，所以一个任务可以先作为 worker、再作为被复核的任务，各被推迟 `modelRounds` 轮。窗口还没到时执行 `taskctl retry --review-only`，命令不会跑，而是打印等到几点再来。复核没有单独配链时沿用 worker 链；worker 的链首刚拒绝过，复核就从接手的那个模型开始。
 
 随时可以问「哪些任务卡住了、为什么」：`taskctl status --stuck`。

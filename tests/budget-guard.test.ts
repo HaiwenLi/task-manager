@@ -17,7 +17,7 @@ import { runBatch } from "../src/batch.js";
 import { claim, lockLive, release } from "../src/claim.js";
 import { resetGuardState } from "../src/budget.js";
 import { runCli, type CliDeps } from "../src/cli.js";
-import { recordGuardRefusal } from "../src/guard-refusals.js";
+import { readGuardRefusals, recordGuardRefusal } from "../src/guard-refusals.js";
 import { readJournal } from "../src/journal.js";
 import { runScheduler } from "../src/scheduler.js";
 import { readSplitPlan } from "../src/split.js";
@@ -25,7 +25,7 @@ import { serializeTaskFile, type Task, type TaskStatus } from "../src/task-file.
 import { TaskStore } from "../src/task-store.js";
 import { runTask, type WorkerConfig, type WorkerDeps, type WorkerEvent } from "../src/worker.js";
 import { REFUSED_RETRY_MS, watchQueue, type WatchFs, type WatchOptions } from "../src/watch.js";
-import { CATALOGUE, adapterOf } from "./helpers/catalogue-fixture.js";
+import { CATALOGUE, FREE, PAID, adapterOf, entry } from "./helpers/catalogue-fixture.js";
 import { buildContinuousTask as task, buildTaskFile } from "./helpers/task-fixture.js";
 import {
   createStopRequests, createWatchEventSeam, doneAdapter, passAcceptance, seedTaskFile, waitForCondition as waitFor,
@@ -229,6 +229,101 @@ describe("runTask: the guard before the claim", () => {
     expect(await readdir(config.tasksDir)).toEqual(["a.md"]);
     // What is reported is the guard's verdict for the model that was refused, and nothing else.
     expect(events).toEqual([{ type: "refused", taskId: "a", detail: PAID_LINE }]);
+  });
+
+  it("runs on a safe head when only the tail is refused", async () => {
+    const store = await seeded();
+    const adapter = guarded(asksForDone(store));
+    const config = cfg({ model: "plan/m", modelFallbacks: ["zen/p"] });
+
+    expect(await runTask(config, watched(store, adapter), unit(), "w")).toBe("done");
+
+    // The work ran on the authorized head; the refused fallback is named once
+    // and never dispatched (design §5, §18 P5).
+    expect(adapter.calls.map((call) => call.model)).toEqual(["plan/m"]);
+    expect(events.find((event) => event.type === "budget-excluded")?.detail).toBe(PAID_LINE);
+    expect(events.some((event) => event.type === "refused")).toBe(false);
+    // Nothing was refused, so the board has no guard record for it.
+    expect(await readGuardRefusals(tasksDir)).toEqual([]);
+  });
+
+  it("drops a refused entry in the middle and keeps the ones after it, in order", async () => {
+    const store = await seeded();
+    const calls: string[] = [];
+    const adapter = Object.assign(new FakeAdapter((args) => {
+      calls.push(args.model ?? "(default)");
+      if (args.model === "plan/m") return { sessionId: "", exitCode: 1, text: "503 service unavailable", failure: "provider" as const };
+      // The excluded model must never be reached by the fallback.
+      if (args.model === "zen/p") throw new Error("the excluded model was dispatched");
+      store.requestDone("a");
+      return { sessionId: "ses-plan-n", exitCode: 0, text: "完成了" };
+    }), adapterOf([FREE, PAID, entry("plan/n", [{ input: 0, output: 0 }])], "plan/m"));
+    const config = cfg({ model: "plan/m", modelFallbacks: ["zen/p", "plan/n"] });
+
+    expect(await runTask(config, watched(store, adapter), unit(), "w")).toBe("done");
+
+    // plan/m refused, the excluded zen/p was never asked, plan/n took the turn.
+    expect(calls).toEqual(["plan/m", "plan/n"]);
+    expect(events.find((event) => event.type === "budget-excluded")?.detail).toContain("zen/p");
+  });
+
+  it("keeps an exactly authorized model runnable when the catalogue cannot be read", async () => {
+    const store = await seeded();
+    const adapter = Object.assign(new FakeAdapter(asksForDone(store)), {
+      modelCatalog: async () => { throw new Error("backend down"); },
+      defaultModelRef: async () => "plan/m",
+    } as Partial<AgentAdapter>);
+    const config = cfg({ model: "zen/p", allowedModels: ["zen/p"] });
+
+    expect(await runTask(config, watched(store, adapter), unit(), "w")).toBe("done");
+
+    expect(adapter.calls.map((call) => call.model)).toEqual(["zen/p"]);
+    expect(events.some((event) => event.type === "refused")).toBe(false);
+  });
+
+  it("still refuses a model nobody authorized when the catalogue cannot be read", async () => {
+    const store = await seeded();
+    const adapter = Object.assign(new FakeAdapter(noTurn), {
+      modelCatalog: async () => { throw new Error("backend down"); },
+    } as Partial<AgentAdapter>);
+    const config = cfg({ model: "zen/p", modelFallbacks: ["plan/m"] });
+
+    expect(await runTask(config, watched(store, adapter), unit(), "w")).toBe("refused");
+
+    expect(adapter.calls).toHaveLength(0);
+    // A cost cap is not exact authorization: it needs the price the read lost.
+    expect(await runTask(cfg({ model: "zen/p", maxCostPerMillion: 100 }), watched(store, adapter), unit(), "w")).toBe("refused");
+  });
+
+  it("reviews on the reviewer's effective chain, not its declared one", async () => {
+    const store = await seeded();
+    const calls: string[] = [];
+    const adapter = Object.assign({
+      prompt: async () => { throw new Error("every turn here goes through start"); },
+      start: (args: PromptArgs) => {
+        const review = args.title?.startsWith("review:") === true;
+        return {
+          result: (async () => {
+            calls.push(`${review ? "review:" : ""}${args.model ?? "(default)"}`);
+            if (review) {
+              return { sessionId: "ses-review", exitCode: 0, text: '{"verdict":"pass","criteria":[{"id":"C1","pass":true,"evidence":"ok"}],"defects":[],"summary":"ok"}' };
+            }
+            store.requestDone("a");
+            return { sessionId: "ses-worker", exitCode: 0, text: "完成了" };
+          })(),
+          inspect: () => ({ state: "exited" as const }),
+          cancel: async () => true,
+        };
+      },
+      contextUsage: async () => 0, contextLimit: async () => 100,
+    }, adapterOf(CATALOGUE, "plan/m")) as AgentAdapter;
+    // The reviewer's declared chain starts with the paid model; only the free
+    // fallback may be dispatched, and no review seam stands in for the adapter.
+    const config = cfg({ model: "plan/m", reviewerModel: "zen/p", reviewerModelFallbacks: ["plan/m"] });
+
+    expect(await runTask(config, { store, adapter, acceptance: passGate }, unit(), "w")).toBe("done");
+
+    expect(calls).toEqual(["plan/m", "review:plan/m"]);
   });
 
   it("reports the same refusal once per process", async () => {

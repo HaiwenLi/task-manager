@@ -24,7 +24,7 @@ import { REWORK_FILE, carriedRework, renderRwork, reworkPathOf, type ReworkFeedb
 import { readSpec } from "./spec.js";
 import { appendJournal, journalTail } from "./journal.js";
 import { chainPosition, resetRotation, rotateModel, reviewerChain as configuredReviewerChain, taskChain, type Handover, type ModelRole, type ModelRotation } from "./models.js";
-import { checkModels, noteReported, renderVerdicts, reviewerModels, workerModels, type ModelVerdict } from "./budget.js";
+import { effectiveChain, noteReported, policyOf, renderVerdicts, type EffectiveChain, type ModelVerdict } from "./budget.js";
 import { failureFingerprint } from "./fingerprint.js";
 import { startReview, type CriterionResult, type ReviewEvidence, type ReviewResult } from "./review.js";
 import { collectChangeEvidence } from "./changes.js";
@@ -178,7 +178,7 @@ export type WorkerDeps = {
  * refused, which is what its detail holds (the guard's verdicts): the same
  * verdicts at a later offer say nothing new, other verdicts are news.
  */
-export type WorkerEventType = "claimed" | "takeover" | "running" | "handoff" | "turn-failed" | "model-fallback" | "model-deferred" | "model-wait" | "acceptance" | "acceptance-skipped" | "reviewing" | "reviewed" | "rework" | "awaiting-human" | "done" | "blocked" | "ownership-lost" | "escalated" | "controller-error" | "refused" | "outage" | "stopped" | "stop-unconfirmed" | "stop-requested";
+export type WorkerEventType = "claimed" | "takeover" | "running" | "handoff" | "turn-failed" | "model-fallback" | "model-deferred" | "model-wait" | "acceptance" | "acceptance-skipped" | "reviewing" | "reviewed" | "rework" | "awaiting-human" | "done" | "blocked" | "ownership-lost" | "escalated" | "controller-error" | "refused" | "budget-excluded" | "outage" | "stopped" | "stop-unconfirmed" | "stop-requested";
 export type WorkerEvent = { type: WorkerEventType; taskId: string; detail?: string };
 /**
  * `refused`: the budget guard said no, so no model session started and no
@@ -282,6 +282,12 @@ type Run = {
    * task directory (design §6.1).
    */
   rotation: ModelRotation;
+  /**
+   * The guard's effective dispatch chains (design §5, §18 P5): the authorized
+   * entries only, in their declared order. Absent until the post-claim
+   * judgement has run, and for the worker side of a review-only recovery.
+   */
+  effective?: { worker?: string[]; review: string[] };
   /** What each dependency produced; computed once per attempt (see `dependenciesOf`). */
   dependencies?: string | null;
   /** The context sections this attempt was given; read once per attempt (see `contextOf`). */
@@ -450,6 +456,66 @@ async function reportRefusal(tasksDir: string, deps: WorkerDeps, taskId: string,
   if (noteReported(taskId, [detail])) deps.onEvent?.({ type: "refused", taskId, detail });
 }
 
+/**
+ * Say once per process which entries were excluded beside a chain that still
+ * has candidates: they are never dispatched, and the operator can see why
+ * (design §5, §18 P5). Nothing is written into the task's directory — the
+ * first judgement happens before the claim.
+ */
+function reportExcluded(deps: WorkerDeps, taskId: string, excluded: readonly ModelVerdict[]): void {
+  const detail = renderVerdicts(excluded);
+  if (noteReported(`${taskId}\nexcluded`, [detail])) deps.onEvent?.({ type: "budget-excluded", taskId, detail });
+}
+
+/** What the guard made of one attempt: the chains it may walk, and the entries it may not. */
+type JudgedAttempt = {
+  /** The authorized entries per role; absent for the worker side of a review-only recovery. */
+  chains: { worker?: string[]; review: string[] };
+  /** Excluded entries of the roles that have no candidate left: the reason to refuse. */
+  refused: ModelVerdict[];
+  /** Entries excluded beside a chain that still has candidates: shown, never dispatched. */
+  excluded: ModelVerdict[];
+};
+
+/**
+ * Judge every entry of both roles' chains and compile the effective chains
+ * (design §5, §18 P5). A role is refused only when no authorized candidate
+ * remains; a refused entry elsewhere is excluded and reported, and the
+ * allowed ones keep their relative order.
+ */
+async function judgeAttempt(
+  cfg: WorkerConfig, adapter: AgentAdapter, task: Task, reviewOnly: boolean,
+): Promise<JudgedAttempt> {
+  const policy = policyOf(cfg);
+  const judge = (refs: readonly string[]): Promise<EffectiveChain> =>
+    effectiveChain(refs, policy, adapter, undefined, cfg.workdir);
+  const worker = reviewOnly ? undefined : await judge(taskChain(cfg, task));
+  const review = await judge(configuredReviewerChain(cfg, task));
+  const refused = [
+    ...(worker?.refused === true ? worker.excluded : []),
+    ...(review.refused ? review.excluded : []),
+  ];
+  const excluded = [
+    ...(worker?.refused === false ? worker.excluded : []),
+    ...(review.refused ? [] : review.excluded),
+  ];
+  return {
+    chains: { ...(worker === undefined ? {} : { worker: worker.models }), review: review.models },
+    refused: dedupeVerdicts(refused),
+    excluded: dedupeVerdicts(excluded),
+  };
+}
+
+/** One line per entry: the same model in both roles is shown once. */
+function dedupeVerdicts(verdicts: readonly ModelVerdict[]): ModelVerdict[] {
+  const seen = new Set<string>();
+  return verdicts.filter((verdict) => {
+    if (seen.has(verdict.ref)) return false;
+    seen.add(verdict.ref);
+    return true;
+  });
+}
+
 export async function runTask(
   cfg: WorkerConfig, deps: WorkerDeps, task: Task, workerId: string, options: RunTaskOptions = {},
 ): Promise<TaskOutcome> {
@@ -459,19 +525,20 @@ export async function runTask(
   // read of the catalogue included (D11).
   if (deps.stop !== undefined && (deps.stop.isRequested() || await deps.stop.check())) { options.onSkipped?.("stop"); return "skipped"; }
   // The budget guard, before anything is claimed: every model this attempt
-  // may run on is judged first, and a refusal here leaves the task `open`,
-  // with nothing written into its directory and no session started. A
-  // review-only recovery runs the reviewer alone, so the worker's models are
-  // not judged. This is the snapshot the caller passed; the task is judged
-  // again below, as the board holds it once the claim has been made, where a
-  // refusal comes after the claim was written and releases it.
-  const refused = await checkModels(cfg, deps.adapter, options.reviewOnly
-    ? { reviewer: reviewerModels(cfg, task) }
-    : { worker: workerModels(cfg, task), reviewer: reviewerModels(cfg, task) });
-  if (refused.length > 0) {
-    await reportRefusal(cfg.tasksDir, deps, task.id, refused);
+  // may run on is judged first, and its effective chain compiled. A role with
+  // no authorized candidate refuses the task here, leaving it `open`, with
+  // nothing written into its directory and no session started; a refused
+  // entry beside a live candidate is only excluded. A review-only recovery
+  // runs the reviewer alone, so the worker's models are not judged. This is
+  // the snapshot the caller passed; the task is judged again below, as the
+  // board holds it once the claim has been made, where a refusal comes after
+  // the claim was written and releases it.
+  const judged = await judgeAttempt(cfg, deps.adapter, task, options.reviewOnly === true);
+  if (judged.refused.length > 0) {
+    await reportRefusal(cfg.tasksDir, deps, task.id, judged.refused);
     return "refused";
   }
+  if (judged.excluded.length > 0) reportExcluded(deps, task.id, judged.excluded);
   // An interrupt that arrived while the guard judged is seen here, and nothing
   // is claimed.
   if (deps.stop !== undefined && (deps.stop.isRequested() || await deps.stop.check())) { options.onSkipped?.("stop"); return "skipped"; }
@@ -579,11 +646,9 @@ export async function runTask(
     // record exists yet: so far this attempt has written the claim's lock
     // record and the workspace reservation, and nothing more unless the
     // execution state could not be read above.
-    const refusedHere = await checkModels(r.cfg, deps.adapter, r.reviewOnly
-      ? { reviewer: reviewerModels(r.cfg, r.task) }
-      : { worker: workerModels(r.cfg, r.task), reviewer: reviewerModels(r.cfg, r.task) });
-    if (refusedHere.length > 0) {
-      await reportRefusal(cfg.tasksDir, deps, r.task.id, refusedHere);
+    const judgedHere = await judgeAttempt(r.cfg, deps.adapter, r.task, r.reviewOnly);
+    if (judgedHere.refused.length > 0) {
+      await reportRefusal(cfg.tasksDir, deps, r.task.id, judgedHere.refused);
       // On this path the claim's lock record was written (`claim`, above) and
       // is released again by the `finally`. The workspace reservation is given
       // back here: the `finally` releases only the reservation of a record
@@ -595,6 +660,10 @@ export async function runTask(
       await reservation.release();
       return "refused";
     }
+    if (judgedHere.excluded.length > 0) reportExcluded(deps, task.id, judgedHere.excluded);
+    // What dispatch may walk: the guard's effective chains, not the declared
+    // ones, so an excluded entry is never reached by a fallback (§18 P5).
+    r.effective = judgedHere.chains;
     emit(r, task.status === "running" ? "takeover" : "claimed");
     await owned(r, async () => {
       await clearGuardRefusal(cfg.tasksDir, task.id); // offered again and judged allowed at both judgements: the entry leaves
@@ -946,10 +1015,10 @@ async function controlled<T>(
   } finally { r.execution = undefined; if (timer) clearTimeout(timer); }
 }
 
-/** The worker's chain, the one definition of it: the task's own model (else the configured chain), then fallbacks. See `taskChain`. */
-const workerChain = (r: Run): string[] => taskChain(r.cfg, r.task);
-/** The reviewer's chain for this attempt: the one definition of it (`reviewerChain` in `./models.ts`), which the budget guard judges too. */
-const reviewerChain = (r: Run): string[] => configuredReviewerChain(r.cfg, r.task);
+/** The worker's chain as dispatch walks it: the guard's effective one once judged, else the declared chain. See `taskChain`. */
+const workerChain = (r: Run): string[] => r.effective?.worker ?? taskChain(r.cfg, r.task);
+/** The reviewer's chain as dispatch walks it: `reviewerChain` in `./models.ts`, narrowed by the guard once judged. */
+const reviewerChain = (r: Run): string[] => r.effective?.review ?? configuredReviewerChain(r.cfg, r.task);
 
 /**
  * The model a role should use now, per this attempt's chain walk.
@@ -1202,8 +1271,11 @@ async function refusedRound(
   const record: ModelWaitRecord = {
     runId: r.run.id, stage, rounds, firstRefusedAt, refusals: [...refusals],
     // Which chain refused: a later controller compares it with the board's and
-    // lets the window lapse if the owner edited the chain (design §7, P11).
-    chain: stage === "review" ? reviewerChain(r) : workerChain(r),
+    // lets the window lapse if the owner edited the chain (design §7, P11). The
+    // *declared* chain, not the guard's effective one: the record is compared
+    // with what the board declares, and the guard may narrow it differently once
+    // a catalogue is back.
+    chain: stage === "review" ? configuredReviewerChain(r.cfg, r.task) : taskChain(r.cfg, r.task),
     nextAt: refused || earliest === undefined ? new Date(now.getTime() + modelCooldownMsOf(r.cfg)).toISOString() : earliest,
     updatedAt: now.toISOString(),
   };

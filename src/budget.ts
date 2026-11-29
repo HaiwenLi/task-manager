@@ -196,30 +196,48 @@ export function defaultRefOf(adapter: AgentAdapter, state: GuardState = moduleSt
 }
 
 /**
- * The disallowed verdicts for the roles that will run in one task. An absent
- * role is not judged. Never throws: an adapter that cannot list models answers
- * `[]`, and a backend that cannot be read refuses everything it was asked about.
- * The backend is asked in `cfg.workdir`: the directory the task's sessions
- * start in, which the backend answers by.
+ * One role's dispatch chain as the guard allows it (design §5, §18 P5).
+ *
+ * The chain is ordered, and the guard judges every entry; an entry it will not
+ * allow is **excluded and shown, never dispatched**, and the allowed entries
+ * run in their declared order. A refused tail therefore no longer refuses a
+ * safe head, and a refused entry in the middle does not block the allowed ones
+ * after it. Only when no authorized candidate remains is the role refused.
  */
-export async function checkModels(
-  cfg: WorkerConfig,
+export type EffectiveChain = {
+  /** The authorized entries, in their declared order and in the dispatcher's form (variants kept). */
+  models: string[];
+  /** Every entry that may not run, in the order given; the role's default when its chain is empty. */
+  excluded: ModelVerdict[];
+  /** No authorized candidate remains: this role has nothing it may run. */
+  refused: boolean;
+};
+
+/**
+ * Compile one role's effective dispatch chain. Never throws. An adapter that
+ * cannot list models is not guarded (the chain stands as declared). An empty
+ * declared chain means the backend default, which is judged as one entry: it
+ * is the role's only candidate.
+ */
+export async function effectiveChain(
+  refs: readonly string[],
+  policy: BudgetPolicy,
   adapter: AgentAdapter,
-  roles: { worker?: readonly string[]; reviewer?: readonly string[] },
   state: GuardState = moduleState,
-): Promise<ModelVerdict[]> {
+  cwd?: string,
+): Promise<EffectiveChain> {
   // No catalogue, no guard: the fakes that never list models must pass untouched.
-  if (typeof adapter.modelCatalog !== "function") return [];
-  const lists = [roles.worker, roles.reviewer].filter((list): list is readonly string[] => list !== undefined);
-  if (lists.length === 0) return [];
-  const asked = unique(lists.flat());
-  try {
-    // A role with an empty chain runs on the backend default, so that is judged too, once.
-    const verdicts = await judge(asked, lists.some((list) => list.length === 0), policyOf(cfg), adapter, state, cfg.workdir);
-    return verdicts.filter((v) => !v.allowed);
-  } catch (error) {
-    return closed(asked, `${UNJUDGED}（${messageOf(error)}）`);
+  if (typeof adapter.modelCatalog !== "function") return { models: [...refs], excluded: [], refused: false };
+  const verdicts = await judgeRefs(refs, policy, adapter, state, cwd);
+  const excluded = verdicts.filter((verdict) => !verdict.allowed);
+  if (refs.length === 0) {
+    // The role runs on the backend default: no entry to name, and the default's
+    // own verdict is the whole answer.
+    return { models: [], excluded, refused: excluded.length > 0 };
   }
+  const allowed = new Set(verdicts.filter((verdict) => verdict.allowed).map((verdict) => verdict.ref));
+  const models = refs.filter((ref) => allowed.has(baseRef(ref)));
+  return { models, excluded, refused: models.length === 0 };
 }
 
 /**
@@ -240,7 +258,7 @@ export async function judgeRefs(
   try {
     return await judge(asked, asked.length === 0, policy, adapter, state, cwd);
   } catch (error) {
-    return closed(asked.length > 0 ? asked : [BACKEND_DEFAULT], `${UNJUDGED}（${messageOf(error)}）`);
+    return closed(asked.length > 0 ? asked : [BACKEND_DEFAULT], `${UNJUDGED}（${messageOf(error)}）`, policy);
   }
 }
 
@@ -252,7 +270,8 @@ export function renderVerdicts(verdicts: readonly ModelVerdict[]): string {
       : verdict.costClass === "paid"
         ? `按量计费，约 $${shown(verdict.dollarsPerMillion)} / 百万 token`
         : "成本未知";
-    return `- ${verdict.ref}  provider=${verdict.providerID || "-"}  enabled=${verdict.enabled ?? "-"}  variants=${verdict.variants.join(",") || "-"}  ${verdict.allowed ? `放行（${cost}）` : `拒绝：${verdict.reason}`}`;
+    const note = verdict.allowed && verdict.reason !== undefined ? `；${verdict.reason}` : "";
+    return `- ${verdict.ref}  provider=${verdict.providerID || "-"}  enabled=${verdict.enabled ?? "-"}  variants=${verdict.variants.join(",") || "-"}  ${verdict.allowed ? `放行（${cost}${note}）` : `拒绝：${verdict.reason}`}`;
   }).join("\n");
 }
 
@@ -285,11 +304,11 @@ async function judge(
     else if (!refs.includes(ref)) refs.push(ref);
   }
   if (listing.status === "rejected") {
-    return [...closed(refs, `${UNREADABLE}（${head(messageOf(listing.reason))}）`), ...verdicts];
+    return [...closed(refs, `${UNREADABLE}（${head(messageOf(listing.reason))}）`, policy), ...verdicts];
   }
   // `null` cannot happen here (the callers return before an adapter without `modelCatalog`); one would still be no models.
   const catalogue = listing.value ?? [];
-  if (catalogue.length === 0) return [...closed(refs, EMPTY), ...verdicts];
+  if (catalogue.length === 0) return [...closed(refs, EMPTY, policy), ...verdicts];
   return [...refs.map((ref) => classify(ref, catalogue, policy)), ...verdicts];
 }
 
@@ -313,11 +332,32 @@ function decide(verdict: ModelVerdict, policy: BudgetPolicy): ModelVerdict {
   return { ...verdict, reason };
 }
 
-/** Every ref answered the same way: unknown, and not allowed. */
-function closed(refs: readonly string[], reason: string): ModelVerdict[] {
-  return refs.map((ref) => ({
-    ref, providerID: providerOf(ref), costClass: "unknown", dollarsPerMillion: null, enabled: null, variants: [], allowed: false, reason,
-  }));
+/**
+ * Every ref the read could not judge, refused — except one the owner has
+ * authorized exactly: a catalogue that is down cannot invalidate "run this
+ * model" (design §5, §18 P5). Exact means `allowedModels` names the ref,
+ * `allowedProviders` names its provider, or `allowPaidModels` covers cost. A
+ * cost cap alone is not exact: it needs a fresh price, which is what the failed
+ * read did not provide.
+ */
+function closed(refs: readonly string[], reason: string, policy: BudgetPolicy): ModelVerdict[] {
+  return refs.map((ref) => {
+    const base = baseRef(ref);
+    const providerID = providerOf(base);
+    const note = exactAuthorization(base, providerID, policy);
+    return {
+      ref: base, providerID, costClass: "unknown", dollarsPerMillion: null, enabled: null, variants: [], allowed: note !== undefined,
+      reason: note === undefined ? reason : `${reason}；按 ${note} 放行`,
+    };
+  });
+}
+
+/** Which exact authorization applies, if any; the note a verdict carries when the catalogue could not be read. */
+function exactAuthorization(ref: string, providerID: string, policy: BudgetPolicy): string | undefined {
+  if (policy.allowedModels?.includes(ref) === true) return "allowedModels 点名";
+  if (policy.allowedProviders?.includes(providerID) === true) return "allowedProviders 点名其 provider";
+  if (policy.allowPaidModels === true) return "allowPaidModels";
+  return undefined;
 }
 
 function unconfirmedDefault(): ModelVerdict {

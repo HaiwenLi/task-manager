@@ -491,11 +491,12 @@ describe("taskctl run", () => {
   });
 
   it("exits 3, not 1, when tasks were also refused by the budget guard", async () => {
-    // 001-paid runs on a paid model the guard refuses; 002-a runs on a free one the provider refuses.
+    // 001-paid runs on a paid model the guard refuses and has no authorized
+    // fallback; 002-a runs on a free one the provider refuses.
     // They share one workdir, so they are offered in board order: the refused one first, because a task
     // that has run out of rounds ends the offering and nothing after it would be offered, refused or not.
     await seedTaskFile(tasks, buildContinuousTask("001-paid", { model: "zen/p" }), buildContinuousTask("002-a", { model: "plan/m" }));
-    const configPath = await writeConfig({ modelChain: ["plan/m"], modelRounds: 1 });
+    const configPath = await writeConfig({ modelChain: ["zen/p"], modelRounds: 1 });
     const lines: string[] = [];
 
     const code = await runCli(["run", "--config", configPath], {
@@ -506,7 +507,12 @@ describe("taskctl run", () => {
     expect(code).toBe(EXIT_OUTAGE);
     expect(lines.filter((line) => line.startsWith("[001-paid] refused "))).toHaveLength(1);
     expect(lines).toContain("[scheduler] 1 task(s) refused by the budget guard; no model session was started for them");
-    expect(lines.filter((line) => line.startsWith("[model-outage]"))).toHaveLength(5);
+    const report = lines.filter((line) => line.startsWith("[model-outage]"));
+    // The header, two model lines (002-a's own plan/m, and the configured zen/p
+    // the guard excluded, so the attempt never tried it), rounds, waiting, decision.
+    expect(report).toHaveLength(6);
+    expect(report.some((line) => line.includes("plan/m") && line.includes("503"))).toBe(true);
+    expect(report.some((line) => line.includes("zen/p") && line.includes("not tried"))).toBe(true);
     expect(await store.get("001-paid")).toMatchObject({ status: "open", retries: 0 });
   });
 

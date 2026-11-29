@@ -5,6 +5,16 @@ costs money per token or does not say what it costs. Grown from appendix D of
 the design (`docs/superpowers/specs/2026-11-25-learning-loop-design.md`) once
 the branch was built and reviewed.
 
+> **Amended 2026-11-29** by the design's re-baseline (§5, §18 P5). The guard now
+> compiles an ordered **effective dispatch chain** per role instead of refusing a
+> task when any model in its chain is refused: an unauthorized entry is excluded,
+> shown and never dispatched, and the allowed entries run in their declared
+> order. Only a role with no authorized candidate refuses the task. An entry the
+> owner authorized exactly (`allowedModels` names it, `allowedProviders` names
+> its provider, or `allowPaidModels` covers cost) stays dispatchable when the
+> catalogue cannot be read; a `maxCostPerMillion` decision still needs the fresh
+> price that read provides. The classes and allow-lists below are unchanged.
+
 ## Context
 
 - Retro P01: a model chain copied from an older project ran six tasks on
@@ -37,11 +47,12 @@ the branch was built and reviewed.
 - A model the backend has disabled is never allowed.
 - **Fail closed.** A catalogue that cannot be read, times out or comes back
   empty refuses every model the call was asked about (`模型目录读不到…`,
-  `模型目录是空的…`). None of that is a stable truth about a backend that can
-  run anything: on 2026-11-25 one probe of the real service saw no models where
-  three later probes saw 124 each. Such an answer is not remembered, so the
-  next call asks again. When the backend names no default model for an empty
-  chain, the verdict is `后端默认模型无法确认`.
+  `模型目录是空的…`) — except one the owner authorized exactly, which needs no
+  price to be allowed (the amendment above). None of that is a stable truth
+  about a backend that can run anything: on 2026-11-25 one probe of the real
+  service saw no models where three later probes saw 124 each. Such an answer is
+  not remembered, so the next call asks again. When the backend names no default
+  model for an empty chain, the verdict is `后端默认模型无法确认`.
 - **Read per directory, kept per process.** The service answers `model.list`
   and `model.default` by the directory it is asked in — a project-level
   `opencode.json` changes both — and a session starts in the task's workdir.
