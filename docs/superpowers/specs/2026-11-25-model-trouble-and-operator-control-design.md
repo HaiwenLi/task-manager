@@ -294,9 +294,11 @@ The verdict is scoped to the task's own chain and to one controller:
   *Call.* One thing is added to the guard's refusal path. The controller records the refusal once
   for the board, outside the task's directory, so the guarantee that nothing is written there holds.
   The record is `.taskctl/guard-refusals.json` (beside the tasks directory) and holds the task, the
-  time and the guard's line. The stuck list reads that record (§8). The entry is removed when the
-  task is next offered and not refused, or when it leaves `open`. *(The watch queue keeps the same
-  fact a second time in its own memory; the record is to become the one store — §18, P8.)*
+  time and the guard's line. The stuck list reads that record (§8), and so does the watch queue:
+  the interval below is measured from the record's time, and no second copy of the fact exists in
+  memory (§18, P8). The entry is removed when the task is next offered and not refused, or when it
+  can no longer be offered at all — its status is neither `open` nor `running` (a takeover of a dead
+  attempt is still offered, so its refusal must cool it like any other).
 - The deferral replaces the other path: the functions that `block` a task because its models refused
   or are cooling (`blockForQuota`, `blockForCooldown`) and the schedulers' treatment of the task they
   blocked. In each scheduler a deferral is a second exclusion, beside the guard's: neither counts as
@@ -559,7 +561,8 @@ One per item of §14:
   split records one example per published child.
 - the review of 2026-11-28 (§18): a fallback leaves no `models.json` in the task directory, a file an
   older version left there neither steers the round nor is rewritten, and a retry does not archive
-  one; a refusal that mentions an allowance gets no event branch and no pause of its own.
+  one; a refusal that mentions an allowance gets no event branch and no pause of its own; the watch
+  queue cools a task from the board's guard record, including a refusal this queue never saw.
 
 ### Gates and live checks
 
@@ -728,7 +731,6 @@ hold, and what the review removed was claims it could not carry.
 | # | What is still to build | Where the rule is written |
 |---|---|---|
 | P5 | An ordered effective dispatch chain: owner authorization stays valid without a fresh catalogue; an unauthorized tail does not refuse a safe head. | §5 |
-| P8 | The guard-refusal fact has one store: `.taskctl/guard-refusals.json`, not that record and the watch queue's memory. | §6 |
 | P9 | A pass whose every dispatch was a deferral does not count toward the scheduler's pass budget. | §6 |
 | P11 | Editing the chain clears the deferral windows of the tasks whose chain changed. | §7 |
 | P19 | The cooldown/lease redesign the TRIZ lens asked for: per-(task, stage, model) refusal history, and a board-level epoch-fenced probe lease so one task's refusal cannot suppress an independent task's probe. Not in this round; the scoped evidence rule above removes the false verdict it was aimed at. | §4.2, §6 |
@@ -743,9 +745,10 @@ keeps only its status line; the verdict is in `rework.md`), P16 (a lane flag wit
 only be `complex`, and the record carries the true source), P17 (`taskctl lanes` is gone; the example
 log is the only store), P18 (a split child inherits the parent's lane and the split path records an
 example), and P6 (the chain walk is the attempt's memory; no `models.json` is written, and one an
-older version left is ignored), and P7 (the quota branch is gone: a refusal switches models at once,
-whatever it says, and `src/dispatch.ts` with it). The markers in §4.2, §6, §9, §11 and §12 are
-removed, and §13 carries the regressions.
+older version left is ignored), P7 (the quota branch is gone: a refusal switches models at once,
+whatever it says, and `src/dispatch.ts` with it), and P8 (the guard's refusal has one store: the
+watch queue reads `.taskctl/guard-refusals.json` and keeps no memory of its own). The markers in
+§4.2, §6, §9, §11 and §12 are removed, and §13 carries the regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

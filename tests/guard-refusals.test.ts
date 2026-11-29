@@ -104,14 +104,24 @@ describe("the board's record of a budget-guard refusal", () => {
     expect(await readFile(file, "utf8")).toBe(before);
   });
 
-  it("drops the entries of tasks that are no longer open, and only those", async () => {
+  it("drops the entries of tasks that can no longer be offered, and only those", async () => {
     await recordGuardRefusal(tasks, "003-paid", PAID_LINE, new Date(AT));
     await recordGuardRefusal(tasks, "004-gone", PAID_LINE, new Date(AT));
     await recordGuardRefusal(tasks, "005-removed", PAID_LINE, new Date(AT));
+    await recordGuardRefusal(tasks, "006-dead-lock", PAID_LINE, new Date(AT));
 
-    await pruneGuardRefusals(tasks, [{ id: "003-paid", status: "open" }, { id: "004-gone", status: "blocked" }]);
+    await pruneGuardRefusals(tasks, [
+      { id: "003-paid", status: "open" },
+      { id: "004-gone", status: "blocked" },
+      // A running task is still offered when its lock is dead, so its refusal
+      // must cool it the same way (the watch queue has no memory of its own).
+      { id: "006-dead-lock", status: "running" },
+    ]);
 
-    expect(await readGuardRefusals(tasks)).toEqual([{ taskId: "003-paid", at: AT, line: PAID_LINE }]);
+    expect(await readGuardRefusals(tasks)).toEqual([
+      { taskId: "003-paid", at: AT, line: PAID_LINE },
+      { taskId: "006-dead-lock", at: AT, line: PAID_LINE },
+    ]);
   });
 
   it("never throws: a record that cannot be written or read changes nothing", async () => {

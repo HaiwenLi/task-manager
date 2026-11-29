@@ -525,6 +525,7 @@ describe("watch", () => {
         offered.push(task.id);
         if (task.id === "002-b") await writeModelWait(tasks, "002-b", deferral(processRun(), { nextAt: new Date(Date.now() + 60_000).toISOString() }));
         if (task.id === "003-c") await stop.request();
+        if (task.id === "001-a") await recordGuardRefusal(tasks, "001-a", "zen/p is paid");
         return task.id === "001-a" ? "refused" : task.id === "002-b" ? "open" : "done";
       },
     })).toEqual({ reason: "stop" });

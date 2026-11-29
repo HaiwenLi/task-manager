@@ -8,18 +8,19 @@ import { modelWaitHolds } from "./model-wait.js";
 import { assertAcyclic, taskWorkdir } from "./scheduler.js";
 import { runTask, settleExhausted, type WorkerConfig, type WorkerDeps } from "./worker.js";
 import { controlDir, acquireWatchLock, heartbeatWatchLock, releaseWatchLock } from "./watch-lock.js";
-import { pruneGuardRefusals } from "./guard-refusals.js";
+import { pruneGuardRefusals, readGuardRefusals } from "./guard-refusals.js";
 import { readStopNowRequest, stopRequestPath, stopNowRequestPath } from "./stop.js";
 
 export { stopRequestPath };
 
 /**
  * How long the queue leaves a task the budget guard refused out of its
- * candidates before it offers the task again. Offering it at every wake would
- * not change the answer: the policy is fixed for the life of the process, and
- * a catalogue that was read is remembered. What can have changed by then is a
- * catalogue that could not be read — a backend that was down, or that answered
- * nothing — because a failed read is never remembered and is asked for again.
+ * candidates before it offers the task again, measured from the board record's
+ * own time. Offering it at every wake would not change the answer: the policy
+ * is fixed for the life of the process, and a catalogue that was read is
+ * remembered. What can have changed by then is a catalogue that could not be
+ * read — a backend that was down, or that answered nothing — because a failed
+ * read is never remembered and is asked for again.
  */
 export const REFUSED_RETRY_MS = 300_000;
 
@@ -115,8 +116,6 @@ export async function watchQueue(
   let stopping = false;
   let ownershipError: Error | undefined;
   let heartbeatFailureReported = false;
-  // When each task was last refused by the budget guard: this queue's own memory, for as long as the queue lives.
-  const refusedAt = new Map<string, number>();
   // Tasks a per-task stop ended: not offered again for as long as this queue lives.
   const stoppedHere = new Set<string>();
   const refusedRetryMs = options.refusedRetryMs ?? REFUSED_RETRY_MS;
@@ -203,7 +202,7 @@ export async function watchQueue(
       if (await stopOrLost()) return { reason: "stop" };
       let scheduled: Awaited<ReturnType<typeof scheduleOnce>>;
       try {
-        scheduled = await scheduleOnce(cfg, deps, runOne, runSelected, stopOrLost, refusedAt, stoppedHere, refusedRetryMs);
+        scheduled = await scheduleOnce(cfg, deps, runOne, runSelected, stopOrLost, stoppedHere, refusedRetryMs);
       } catch (error) {
         if (ownershipError !== undefined) throw ownershipError;
         // A board that cannot be scheduled right now — a hand-edited file with
@@ -242,21 +241,23 @@ async function scheduleOnce(
   runOne: typeof runTask,
   runSelected: typeof runBatch,
   shouldStop: () => Promise<boolean>,
-  /** When each task was last refused by the budget guard; the queue's own memory. */
-  refusedAt: Map<string, number>,
   /** Tasks a per-task stop ended: not offered again while this queue lives. */
   stoppedHere: Set<string>,
   retryMs: number,
 ): Promise<"worked" | "wait" | "stopped" | { outage: string }> {
-  // A task refused lately is *cooling*: to offer it again now would only ask
-  // the guard the same question and get the same answer.
-  const cooling = (id: string): boolean => {
-    const at = refusedAt.get(id);
-    return at !== undefined && Date.now() - at < retryMs;
-  };
   const board = await deps.store.list();
   assertAcyclic(board);
   await pruneGuardRefusals(cfg.tasksDir, board);
+  // A task refused lately is *cooling*: to offer it again now would only ask
+  // the guard the same question and get the same answer. The fact lives in the
+  // board record (`.taskctl/guard-refusals.json`), written when the guard
+  // judged the task; this queue keeps no copy of its own (design §6, §18 P8),
+  // so a refusal recorded by another controller cools the task here too.
+  const refusedAt = new Map((await readGuardRefusals(cfg.tasksDir)).map((entry) => [entry.taskId, Date.parse(entry.at)]));
+  const cooling = (id: string): boolean => {
+    const at = refusedAt.get(id);
+    return at !== undefined && Number.isFinite(at) && Date.now() - at < retryMs;
+  };
   // The deferral is a second exclusion beside the guard's: a task waiting for
   // its next model window is not offered, and what the queue picks instead is
   // whatever stands behind it.
@@ -283,13 +284,13 @@ async function scheduleOnce(
       // up by a later board scan, never appended to the active batch.
       const result = await runSelected(cfg, deps, selected, { shouldStop });
       if (result.stoppedAt !== undefined && result.outcome === "refused") {
-        refusedAt.set(result.stoppedAt, Date.now());
         // The refusal itself ran nothing, so when nothing else in the batch
         // did either it is no reason for an immediate fresh snapshot: the
-        // queue waits, and the next pass leaves the task out. What the batch
-        // finished before the refusal may have made other tasks eligible,
-        // and those are not worth waiting for: the next pass leaves the
-        // refused task out just the same, so nothing can spin.
+        // queue waits, and the next pass leaves the task out — its record is
+        // already on the board. What the batch finished before the refusal may
+        // have made other tasks eligible, and those are not worth waiting for:
+        // the next pass leaves the refused task out just the same, so nothing
+        // can spin.
         return result.done.length > 0 ? "worked" : "wait";
       }
       if (result.stoppedAt !== undefined && result.outcome === "outage") return { outage: result.stoppedAt };
@@ -319,7 +320,6 @@ async function scheduleOnce(
     candidate,
     `watch-${process.pid}-${candidate.id}`,
   );
-  if (outcome === "refused") refusedAt.set(candidate.id, Date.now());
   if (outcome === "stopped") stoppedHere.add(candidate.id);
   if (outcome === "open" && !(await shouldStop())) {
     // The controller's decision, taken now that nothing is in flight: watch is

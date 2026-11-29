@@ -51,19 +51,25 @@ export async function clearGuardRefusal(tasksDir: string, taskId: string): Promi
 }
 
 /**
- * Remove the entries of tasks that are no longer `open` on the board. Never
- * throws, and a record with nothing to drop is not rewritten — an absent or
- * empty record creates no `.taskctl` and takes no lock.
+ * Remove the entries of tasks that are no longer on the queue's board: only an
+ * `open` or `running` task can be offered again. A `running` task is kept
+ * because a takeover of a dead attempt is still offered, and a guard refusal of
+ * that offer must cool the task like any other (the watch queue reads this
+ * record and nothing else). Never throws, and a record with nothing to drop is
+ * not rewritten — an absent or empty record creates no `.taskctl` and takes no
+ * lock.
  */
 export async function pruneGuardRefusals(tasksDir: string, board: readonly Pick<Task, "id" | "status">[]): Promise<void> {
   try {
     const record = await readRecord(tasksDir);
-    const open = new Set(board.filter((task) => task.status === "open").map((task) => task.id));
-    const kept = Object.keys(record.refusals).filter((taskId) => open.has(taskId));
+    const runnable = new Set(board
+      .filter((task) => task.status === "open" || task.status === "running")
+      .map((task) => task.id));
+    const kept = Object.keys(record.refusals).filter((taskId) => runnable.has(taskId));
     if (kept.length === Object.keys(record.refusals).length) return;
     await mutate(tasksDir, (current) => {
       for (const taskId of Object.keys(current.refusals)) {
-        if (!open.has(taskId)) delete current.refusals[taskId];
+        if (!runnable.has(taskId)) delete current.refusals[taskId];
       }
       return current;
     });

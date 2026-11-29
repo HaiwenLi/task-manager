@@ -17,6 +17,7 @@ import { runBatch } from "../src/batch.js";
 import { claim, lockLive, release } from "../src/claim.js";
 import { resetGuardState } from "../src/budget.js";
 import { runCli, type CliDeps } from "../src/cli.js";
+import { recordGuardRefusal } from "../src/guard-refusals.js";
 import { readJournal } from "../src/journal.js";
 import { runScheduler } from "../src/scheduler.js";
 import { readSplitPlan } from "../src/split.js";
@@ -546,10 +547,30 @@ describe("a batch and the watch queue", () => {
         offered.push(offeredTask.id);
         // The end of the test, and a bound on a queue that offers a forever.
         if (offeredTask.id === "b" || offered.length >= 6) await requestStop();
+        if (offeredTask.id === "a") await recordGuardRefusal(tasks, "a", "zen/p is paid");
         return offeredTask.id === "a" ? "refused" : "done";
       },
     });
     expect(offered).toEqual(["a", "b"]);
+  });
+
+  it("cools a task from the board record, even when this queue never saw the refusal", async () => {
+    await seedTaskFile(tasks, buildTaskFile({ id: "a", title: "a" }), buildTaskFile({ id: "b", title: "b" }));
+    // An earlier controller refused a for a reason this queue never judged: the
+    // record is the one store, and the interval is read off it (design §6).
+    await recordGuardRefusal(tasks, "a", "zen/p is paid");
+    const offered: string[] = [];
+
+    await queue({
+      watchFs, fallbackMs: 10, debounceMs: 5, refusedRetryMs: 60_000,
+      runOne: async (_c, _d, offeredTask) => {
+        offered.push(offeredTask.id);
+        if (offeredTask.id === "b") await requestStop();
+        return "done";
+      },
+    });
+
+    expect(offered).toEqual(["b"]);
   });
 
   it("watch does not spin on a refused task, and judges it again later", async () => {
@@ -562,6 +583,8 @@ describe("a batch and the watch queue", () => {
         at.push(Date.now());
         // Judged a third time: enough to see the interval twice, and the end of the test.
         if (at.length === 3) await requestStop();
+        // The guard's refusal leaves its record, as `runTask` does in production.
+        await recordGuardRefusal(tasks, "a", "zen/p is paid");
         return "refused";
       },
     });
@@ -586,6 +609,8 @@ describe("a batch and the watch queue", () => {
         batches.push(ids);
         if (batches.length === 2) await requestStop();
         previousEnded = Date.now();
+        // A refusal inside the batch leaves the same board record `runTask` writes.
+        await recordGuardRefusal(tasks, "a", "zen/p is paid");
         return { done: [], stoppedAt: "a", outcome: "refused", pending: ids.slice(1) };
       },
       runOne: async () => { await requestStop(); return "done"; },
@@ -613,6 +638,8 @@ describe("a batch and the watch queue", () => {
         batches.push(ids);
         if (batches.length === 2) await requestStop();
         previousEnded = Date.now();
+        // The batch's refusal leaves the same board record `runTask` writes.
+        await recordGuardRefusal(tasks, "c", "zen/p is paid");
         return { done: ["b"], stoppedAt: "c", outcome: "refused", pending: ids.filter((id) => id !== "b") };
       },
       runOne: async () => { await requestStop(); return "done"; },
@@ -643,6 +670,7 @@ describe("a batch and the watch queue", () => {
         at.push(Date.now());
         // Judged a second time: the end of the test.
         if (offered.filter((id) => id === "a").length === 2) await requestStop();
+        await recordGuardRefusal(tasks, offeredTask.id, "zen/p is paid");
         return "refused";
       },
     });
