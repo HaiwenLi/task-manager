@@ -11,7 +11,7 @@ import { retryTask } from "../src/reconcile.js";
 import { resetGuardState } from "../src/budget.js";
 import type { AgentAdapter } from "../src/adapters/types.js";
 import type { TaskOutcome, WorkerConfig, WorkerDeps, WorkerEvent } from "../src/worker.js";
-import { MODEL_ROUNDS_DEFAULT, type ModelWaitRecord, type RunContext, newRunContext, processRun, readModelWait, writeModelWait } from "../src/model-wait.js";
+import { DEFAULT_MODEL_KEY, MODEL_ROUNDS_DEFAULT, type ModelWaitRecord, type RunContext, newRunContext, processRun, readModelWait, writeModelWait } from "../src/model-wait.js";
 import { outageReport, renderOutageReport } from "../src/stuck.js";
 import { readGuardRefusals, recordGuardRefusal } from "../src/guard-refusals.js";
 import { watchLockPath } from "../src/watch-lock.js";
@@ -157,6 +157,59 @@ describe("runScheduler and a deferral", () => {
     });
 
     expect(result).toEqual({ done: ["001-a", "002-b"], blocked: [], pending: [] });
+  });
+
+  it("a pass that only dispatched a deferral does not count against the pass budget", async () => {
+    // Under a budget of one, the deferral pass must not be the pass that ends
+    // the run: the task waits for its window and is then served.
+    await seed("001-a");
+    const run = newRunContext(START);
+    let now = START;
+    let offers = 0;
+
+    const result = await runScheduler(config({ run }), { store, adapter: idle(), acceptance: failGate }, {
+      now: () => now,
+      sleep: async (ms) => { now = new Date(now.getTime() + ms); },
+      maxPasses: 1,
+      run: async (cfg, deps, task) => {
+        offers += 1;
+        if (offers === 1) {
+          await writeModelWait(tasks, task.id, deferral(run, { nextAt: new Date(now.getTime() + 60_000).toISOString() }));
+          return "open";
+        }
+        return settle(cfg, deps, task);
+      },
+    });
+
+    expect(offers).toBe(2);
+    expect(result).toEqual({ done: ["001-a"], blocked: [], pending: [] });
+  });
+
+  it("a pass whose decision blocked a task is not a pass that only waited", async () => {
+    await seed("001-a", ["workdir: a"]);
+    await seed("002-b", ["workdir: b"]);
+    await mkdir(join(tasks, "001-a"), { recursive: true });
+    const run = newRunContext(START);
+    // A turn was accepted on 001-a's chain after its first refusal: the
+    // decision is "the task itself is the problem", so the task is blocked.
+    run.accepted.set(DEFAULT_MODEL_KEY, START.getTime() + 30_000);
+    const offered: string[] = [];
+
+    const result = await runScheduler(config({ parallel: 1, run }), { store, adapter: idle(), acceptance: failGate }, {
+      now: () => new Date(START.getTime() + 60_000),
+      maxPasses: 2,
+      run: async (cfg, deps, task) => {
+        offered.push(task.id);
+        if (task.id === "001-a") { await writeModelWait(tasks, "001-a", spent(run)); return "open"; }
+        return settle(cfg, deps, task);
+      },
+    });
+
+    // The blocking decision is terminal work, so the run went on to 002-b
+    // instead of stopping as if it had only waited.
+    expect(offered).toEqual(["001-a", "002-b"]);
+    expect(result.done).toEqual(["002-b"]);
+    expect(result.blocked).toEqual(["001-a"]);
   });
 
   it("a lapsed deferral whose claim is refused ends the run instead of spinning", async () => {

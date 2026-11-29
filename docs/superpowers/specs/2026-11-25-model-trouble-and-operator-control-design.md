@@ -305,8 +305,10 @@ The verdict is scoped to the task's own chain and to one controller:
   progress, and the scheduler leaves each out until its time has come. The two waits are not the
   same. A deferral makes `run` wait and pass again, because a provider's refusal passes. A guard
   refusal never makes `run` wait or offer the task again: waiting changes nothing, since a catalogue
-  that was read is kept for the life of the process (ADR-0012). *(A pass whose every dispatch was a
-  deferral still counts toward the pass budget as built; it should not — §18, P9.)*
+  that was read is kept for the life of the process (ADR-0012). A pass whose every dispatch was a
+  deferral is not counted against the scheduler's pass budget: the task is exactly where it was,
+  waiting for a window, and spending the budget on waiting would cut a run off with the task still
+  `open` (§18, P9). A decision that blocked a task in that pass is not waiting and does count.
 - *Call.* A manual `taskctl retry` of a deferred task keeps the earliest time already recorded — a
   retry does not justify asking a model that refused a moment ago again — and starts its rounds
   again: the count and the time of the first refusal are cleared, so the retry buys a fresh
@@ -562,7 +564,8 @@ One per item of §14:
 - the review of 2026-11-28 (§18): a fallback leaves no `models.json` in the task directory, a file an
   older version left there neither steers the round nor is rewritten, and a retry does not archive
   one; a refusal that mentions an allowance gets no event branch and no pause of its own; the watch
-  queue cools a task from the board's guard record, including a refusal this queue never saw.
+  queue cools a task from the board's guard record, including a refusal this queue never saw; a pass
+  that only dispatched a deferral is not counted against the run's pass budget.
 
 ### Gates and live checks
 
@@ -731,7 +734,6 @@ hold, and what the review removed was claims it could not carry.
 | # | What is still to build | Where the rule is written |
 |---|---|---|
 | P5 | An ordered effective dispatch chain: owner authorization stays valid without a fresh catalogue; an unauthorized tail does not refuse a safe head. | §5 |
-| P9 | A pass whose every dispatch was a deferral does not count toward the scheduler's pass budget. | §6 |
 | P11 | Editing the chain clears the deferral windows of the tasks whose chain changed. | §7 |
 | P19 | The cooldown/lease redesign the TRIZ lens asked for: per-(task, stage, model) refusal history, and a board-level epoch-fenced probe lease so one task's refusal cannot suppress an independent task's probe. Not in this round; the scoped evidence rule above removes the false verdict it was aimed at. | §4.2, §6 |
 
@@ -746,9 +748,10 @@ only be `complex`, and the record carries the true source), P17 (`taskctl lanes`
 log is the only store), P18 (a split child inherits the parent's lane and the split path records an
 example), and P6 (the chain walk is the attempt's memory; no `models.json` is written, and one an
 older version left is ignored), P7 (the quota branch is gone: a refusal switches models at once,
-whatever it says, and `src/dispatch.ts` with it), and P8 (the guard's refusal has one store: the
-watch queue reads `.taskctl/guard-refusals.json` and keeps no memory of its own). The markers in
-§4.2, §6, §9, §11 and §12 are removed, and §13 carries the regressions.
+whatever it says, and `src/dispatch.ts` with it), P8 (the guard's refusal has one store: the
+watch queue reads `.taskctl/guard-refusals.json` and keeps no memory of its own), and P9 (a pass
+whose every dispatch was a deferral is not progress for the pass budget). The markers in §4.2, §6,
+§9, §11 and §12 are removed, and §13 carries the regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

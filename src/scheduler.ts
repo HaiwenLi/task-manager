@@ -199,8 +199,11 @@ export async function runScheduler(
             // A refused claim ran nothing: counting it as progress would offer
             // the same held task again until a pass count ran out. A task the
             // budget guard refused ran nothing either, so it is not progress
-            // either; and it is not offered again in this run.
-            if (outcome !== "skipped" && outcome !== "refused") ranThisPass += 1;
+            // either; and it is not offered again in this run. A deferral is
+            // not progress either: the task is exactly where it was, waiting
+            // for a model window, and a pass whose every dispatch was a
+            // deferral must not spend the pass budget (design §6, §18 P9).
+            if (outcome !== "skipped" && outcome !== "refused" && outcome !== "open") ranThisPass += 1;
             if (outcome === "done" && !result.done.includes(id)) result.done.push(id);
             if (outcome === "blocked" && !result.blocked.includes(id)) result.blocked.push(id);
             if (outcome === "refused") refused.add(id);
@@ -235,6 +238,9 @@ export async function runScheduler(
     if (deferred.length > 0) {
       const settled = await settleExhausted(cfg, deps, snapshot, deferred, now());
       for (const id of settled.held) if (!result.blocked.includes(id)) result.blocked.push(id);
+      // A task the decision held is blocked with its evidence: that pass did
+      // terminal work, so it is not a pass that merely waited.
+      if (settled.held.length > 0) ranThisPass += 1;
       if (settled.outage !== undefined) { outage = settled.outage; break; }
     }
     // Nothing ran: no eligible task left, so another pass would change nothing.
@@ -243,7 +249,11 @@ export async function runScheduler(
     if (ranThisPass === 0) {
       // …unless a deferral's time is still ahead: the run waits for the
       // nearest one, and says so, because a wait nobody can see is the anti-goal.
-      const next = [...holds]
+      // A deferral produced by this pass is not in `holds`, which was read
+      // before the attempt ran; its record is what the wait is for.
+      const holdsNow = new Map(holds);
+      for (const [id, hold] of await holdsOf(deferred)) holdsNow.set(id, hold);
+      const next = [...holdsNow]
         .filter((entry): entry is [string, Extract<ModelWaitHold, { kind: "window" }>] => entry[1].kind === "window")
         .sort((a, b) => Date.parse(a[1].nextAt) - Date.parse(b[1].nextAt))[0];
       if (next === undefined) break;
