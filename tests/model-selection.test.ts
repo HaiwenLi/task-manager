@@ -39,7 +39,7 @@ const accepted = async () => ({ passed: true, skipped: false as const, exitCode:
 function config(...chain: string[]): WorkerConfig {
   return {
     tasksDir: tasks, workdir: work, agent: "fixture", model: chain[0], modelChain: chain,
-    modelCooldownMs: 900_000, quotaBackoffMs: [0], contextThreshold: 0.8,
+    modelCooldownMs: 900_000, contextThreshold: 0.8,
     retryLimit: 1, lockTtlMs: 5_000, heartbeatMs: 50,
   };
 }

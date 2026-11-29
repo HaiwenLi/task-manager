@@ -8,6 +8,12 @@ export type ModelCooldownEntry = {
   model: string;
   observedAt: string;
   retryAfter: string;
+  /**
+   * What the refused turn said about its cause. New entries are always
+   * `provider`: the quota branch that could say otherwise is gone (design §18,
+   * P7). The field stays in the stored shape so a table an older version wrote
+   * still reads.
+   */
   category: "quota" | "provider";
   reason: string;
 };
@@ -38,14 +44,14 @@ export async function nextModelCooldown(tasksDir: string, chain: readonly string
 export async function noteModelRefusal(
   tasksDir: string,
   model: string,
-  options: { reason: string; category?: "quota" | "provider"; cooldownMs: number; now?: Date },
+  options: { reason: string; cooldownMs: number; now?: Date },
 ): Promise<ModelCooldownEntry> {
   const now = options.now ?? new Date();
   const entry: ModelCooldownEntry = {
     model,
     observedAt: now.toISOString(),
     retryAfter: new Date(now.getTime() + options.cooldownMs).toISOString(),
-    category: options.category ?? "provider",
+    category: "provider",
     reason: options.reason.slice(0, 1_000),
   };
   await mutate(tasksDir, (store) => {

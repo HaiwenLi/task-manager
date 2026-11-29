@@ -25,7 +25,6 @@ import { readSpec } from "./spec.js";
 import { appendJournal, journalTail } from "./journal.js";
 import { chainPosition, resetRotation, rotateModel, reviewerChain as configuredReviewerChain, taskChain, type Handover, type ModelRole, type ModelRotation } from "./models.js";
 import { checkModels, noteReported, renderVerdicts, reviewerModels, workerModels, type ModelVerdict } from "./budget.js";
-import { classifyDispatchFailure, quotaBackoffMs } from "./dispatch.js";
 import { failureFingerprint } from "./fingerprint.js";
 import { startReview, type CriterionResult, type ReviewEvidence, type ReviewResult } from "./review.js";
 import { collectChangeEvidence } from "./changes.js";
@@ -100,13 +99,11 @@ export type WorkerConfig = {
    * human (default 3). See {@link recordAcceptanceFailure}.
    */
   failureFingerprintLimit?: number;
-  /** Backoff schedule after a quota refusal, by step; the last entry repeats. */
-  quotaBackoffMs?: number[];
   /**
    * How many times the model chain may wrap back to its head once the tail is
    * reached (default 0 = a linear chain, spent at the tail). A wrap re-probes
-   * models that refused earlier — quota windows reset while the chain walks —
-   * so a round ends only when the whole cycle has refused.
+   * models that refused earlier — their window may have reset while the chain
+   * walked — so a round ends only when the whole cycle has refused.
    */
   chainCycles?: number;
   /** Shared re-probe window for a provider/model refusal (default 60 seconds). */
@@ -1060,9 +1057,8 @@ async function captureUsage(
 /**
  * One agent turn. The declared return type is the union of "the backend
  * answered" and "we timed out", which is why `failure` has to be part of it:
- * both branches reach the caller's provider check. `durationMs` and `tokens` are
- * what the quota classifier reads: a refusal that returned in a second having
- * spent nothing is an allowance problem, not a task problem.
+ * both branches reach the caller's provider check. `durationMs` is what the
+ * usage snapshot records for the turn.
  */
 async function turn(r: Run, text: string, model: string | undefined, sessionId?: string): Promise<PromptResult & { timedOut: boolean; durationMs: number }> {
   const taskDir = taskDirOf(r.cfg.tasksDir, r.task.id);
@@ -1153,39 +1149,24 @@ async function journalSweep(r: Run, event: string, detail: string): Promise<void
   } catch { /* journal unavailable; the sweep itself already happened */ }
 }
 
-/** Wait out a quota backoff step; a configured empty schedule waits not at all. */
-async function quotaPause(r: Run, step: number): Promise<void> {
-  const schedule = r.cfg.quotaBackoffMs;
-  const ms = schedule === undefined
-    ? quotaBackoffMs(step)
-    : (schedule[Math.min(step, Math.max(0, schedule.length - 1))] ?? 0);
-  if (ms > 0) await new Promise<void>((resolve) => setTimeout(resolve, ms));
-}
-
 async function noteRefusal(
-  r: Run, model: string | undefined, result: PromptResult & { durationMs?: number }, category: "quota" | "provider",
+  r: Run, model: string | undefined, result: PromptResult & { durationMs?: number },
 ): Promise<void> {
   if (model === undefined) return;
   await noteModelRefusal(r.cfg.tasksDir, model, {
     reason: (result.text ?? "provider rejected the turn").slice(0, 1_000),
-    category,
     cooldownMs: modelCooldownMsOf(r.cfg),
   });
 }
 
-/** Note one refused turn — the shared table and this round's list — and say whether it was about allowance. */
+/** Note one refused turn — the shared table and this round's list. */
 async function noteTurnRefusal(
   r: Run, refusals: readonly ModelRefusal[], model: string | undefined, result: PromptResult & { durationMs: number },
-): Promise<{ refusals: ModelRefusal[]; quota: boolean }> {
-  const kind = classifyDispatchFailure({ failure: result.failure, exitCode: result.exitCode,
-    durationMs: result.durationMs, tokens: result.tokens, output: result.text ?? "" });
-  await noteRefusal(r, model, result, kind === "quota" ? "quota" : "provider");
-  return {
-    refusals: addRefusal(refusals, {
-      model: modelKey(model), at: new Date().toISOString(), reason: refusalReason(result), source: "turn",
-    }),
-    quota: kind === "quota",
-  };
+): Promise<ModelRefusal[]> {
+  await noteRefusal(r, model, result);
+  return addRefusal(refusals, {
+    model: modelKey(model), at: new Date().toISOString(), reason: refusalReason(result), source: "turn",
+  });
 }
 
 /**
@@ -1582,19 +1563,15 @@ async function loop(r: Run): Promise<"done" | "blocked" | "open" | "awaiting-hum
       }
       emit(r, "turn-failed", result.timedOut ? "turn timed out; shutdown confirmed" : `exit ${result.exitCode}`);
       if (result.failure === "provider") {
-        // A refusal — quota or not, before or after work — is never the task's
-        // fault: it moves to the next model, and a round with no model left to
-        // try ends the attempt without spending a retry.
-        const noted = await noteTurnRefusal(r, refusals, model, result);
-        refusals = noted.refusals;
-        if (noted.quota) emit(r, "model-fallback", `quota on ${modelKey(model)}; not spending a retry`);
+        // A refusal — before or after work, whatever it says — is never the
+        // task's fault: it moves to the next model, and a round with no model
+        // left to try ends the attempt without spending a retry. There is no
+        // allowance branch: the wording of a refusal changes nothing about it.
+        refusals = await noteTurnRefusal(r, refusals, model, result);
         const advanced = handovers < maxHandovers
-          && await fallBack(r, "worker", `${noted.quota ? "quota exhausted" : "turn rejected"} on ${modelKey(model)}`);
+          && await fallBack(r, "worker", `turn rejected on ${modelKey(model)}`);
         if (!advanced) return await refusedRound(r, "worker", refusals, true);
         handovers++;
-        // Waiting after choosing a *different* healthy provider cools down
-        // nothing. Pause only for a same-model cyclic re-probe.
-        if (noted.quota && await modelFor(r, "worker") === model) await quotaPause(r, handovers - 1);
         // The next model must not continue a session the refusing backend owns.
         fresh = true;
       } else {
@@ -1637,8 +1614,7 @@ async function loop(r: Run): Promise<"done" | "blocked" | "open" | "awaiting-hum
         if (!after || after.seq <= (note?.seq ?? 0)) {
           if (wrap.failure === "provider") {
             // The wrap-up turn was refused like any other: same table entry, same round.
-            const noted = await noteTurnRefusal(r, refusals, model, wrap);
-            refusals = noted.refusals;
+            refusals = await noteTurnRefusal(r, refusals, model, wrap);
             const handedOver = handovers < maxHandovers
               && await fallBack(r, "worker", `wrap-up rejected by ${modelKey(model)}`);
             if (handedOver) handovers++;
@@ -2186,7 +2162,7 @@ async function reviewStage(
     if (reviewerModel !== undefined) {
       await noteModelRefusal(r.cfg.tasksDir, reviewerModel, {
         reason: said,
-        category: "provider", cooldownMs: modelCooldownMsOf(r.cfg),
+        cooldownMs: modelCooldownMsOf(r.cfg),
       });
     }
     await owned(r, () => appendJournal(r.cfg.tasksDir, id, {

@@ -123,7 +123,8 @@ Anti-goals — each of these makes the design a failure even if every goal above
 
 - *A. Defer the task and probe again automatically* — chosen by the owner (§10, decision 2). The
   task stays `open` with an earliest time at which it may be claimed again.
-- *B. Sleep inside the running attempt* (what `quotaPause` does for a same-model re-probe). It is the
+- *B. Sleep inside the running attempt* (what `quotaPause` did for a same-model re-probe, before it
+  was removed, §18 P7). It is the
   smallest change of the three, but the sleeping attempt holds the task lock, the workspace
   reservation and a parallel slot for the whole wait: one waiting task excludes every other task in
   that workspace, a model down for an hour holds the run for an hour, and no status changes while it
@@ -276,9 +277,10 @@ The verdict is scoped to the task's own chain and to one controller:
   every task until its entry expires or a success clears it. It no longer causes `blocked`, and it is
   never read as evidence (§4.2).
 - *Call.* `blockForQuota`, the path that blocked a task at once when the chain could not move on, is
-  replaced by the round logic above: a quota refusal is a refusal. The quota-specific machinery that
-  survives — the hint list, the classifier, the backoff schedule and `quotaPause` — is unreachable
-  at the default `chainCycles: 0` and is to be removed (§18, P7).
+  replaced by the round logic above: a quota refusal is a refusal, and nothing branches on what the
+  refusal says. The quota-specific machinery — the hint list, the classifier, the backoff schedule
+  and `quotaPause` — is gone (§18, P7): a refusal switches models at once, and the only wait is the
+  shared table's window.
 - **The budget guard's refusal is kept apart.** The learning loop added a second thing called a
   refusal: the outcome `refused`, for a task the budget guard judged before any session (ADR-0012).
   It is not a provider refusal. It starts no round, writes no deferral, and is evidence neither for
@@ -557,7 +559,7 @@ One per item of §14:
   split records one example per published child.
 - the review of 2026-11-28 (§18): a fallback leaves no `models.json` in the task directory, a file an
   older version left there neither steers the round nor is rewritten, and a retry does not archive
-  one.
+  one; a refusal that mentions an allowance gets no event branch and no pause of its own.
 
 ### Gates and live checks
 
@@ -726,7 +728,6 @@ hold, and what the review removed was claims it could not carry.
 | # | What is still to build | Where the rule is written |
 |---|---|---|
 | P5 | An ordered effective dispatch chain: owner authorization stays valid without a fresh catalogue; an unauthorized tail does not refuse a safe head. | §5 |
-| P7 | Remove the unreachable quota branch: the hint list, the classifier, `quotaBackoffMs` and `quotaPause`. | §6 |
 | P8 | The guard-refusal fact has one store: `.taskctl/guard-refusals.json`, not that record and the watch queue's memory. | §6 |
 | P9 | A pass whose every dispatch was a deferral does not count toward the scheduler's pass budget. | §6 |
 | P11 | Editing the chain clears the deferral windows of the tasks whose chain changed. | §7 |
@@ -742,8 +743,9 @@ keeps only its status line; the verdict is in `rework.md`), P16 (a lane flag wit
 only be `complex`, and the record carries the true source), P17 (`taskctl lanes` is gone; the example
 log is the only store), P18 (a split child inherits the parent's lane and the split path records an
 example), and P6 (the chain walk is the attempt's memory; no `models.json` is written, and one an
-older version left is ignored). The markers in §4.2, §6, §9, §11 and §12 are removed, and §13 carries
-the regressions.
+older version left is ignored), and P7 (the quota branch is gone: a refusal switches models at once,
+whatever it says, and `src/dispatch.ts` with it). The markers in §4.2, §6, §9, §11 and §12 are
+removed, and §13 carries the regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

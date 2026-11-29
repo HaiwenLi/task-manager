@@ -55,7 +55,7 @@ npx tsx src/main.ts <子命令> [参数]
 | `modelFallbacks` | string[] | `[]` | 模型被 provider 拒绝时依次换用的模型（`provider/model`）。排在任务 `model`（或配置 `model`）之后；没有主模型时整条链为空 |
 | `reviewerModelFallbacks` | string[] | `[]` | 复核会话的降级链，排在 `reviewerModel` 之后；没配 `reviewerModel` 时复核链为空，于是沿用 worker 链 |
 | `modelChain` | string[] | 等价于 `[model]` | 整条派发链：第一个是主模型，其后是替代。设置了就替代 `model` 作为链首，`modelFallbacks` 仍追加在末尾。被 provider 拒绝时按这条链推进（见「模型拒绝与轮次」） |
-| `chainCycles` | number | `0` | 模型链走到链尾后还能回绕到链首几次；`0` = 线性链，到链尾即视为耗尽。回绕是重探此前拒绝过的模型（它的配额窗口可能已经重置），退避照常；回绕只在一轮之内发生，整个循环都被拒绝即本轮结束（见「模型拒绝与轮次」）。每一轮（也就是每次 attempt）与每个复核轮重新计圈 |
+| `chainCycles` | number | `0` | 模型链走到链尾后还能回绕到链首几次；`0` = 线性链，到链尾即视为耗尽。回绕是重探此前拒绝过的模型（它的窗口可能已经重置）；回绕只在一轮之内发生，整个循环都被拒绝即本轮结束（见「模型拒绝与轮次」）。每一轮（也就是每次 attempt）与每个复核轮重新计圈 |
 | `modelCooldownMs` | number | `60000` | 某个模型被 provider 拒绝后，在整个看板内共享的跳过窗口。期间其他 Task 和后续 run 不再向它派发；到期重探，成功清除，显式 `chainCycles` 仍可在本任务内重探。它只是窗口，不会让任务 `blocked` |
 | `modelRounds` | number | `4` | 一个任务在同一次执行里连续几轮被链上所有模型拒绝之后才做判断；必须是正整数。轮次与判断规则见「模型拒绝与轮次」 |
 | `failureFingerprintLimit` | number | `3` | 验收连续给出**同一失败**（归一化后的指纹相同）几次后转 `blocked` 等人工，不再自动重试 |
@@ -365,7 +365,7 @@ npx tsx src/main.ts run [--log <file>] [--config taskctl.json]
 
 provider 拒绝（429 / 配额 / 鉴权 / 5xx / `no-route` 等，即 adapter 标出的 `failure: "provider"`）说的是账号或模型，不是任务。adapter 先看后端给错误标的类型：标成 `provider.*` 的一律算拒绝，不看措辞；没有类型的，按错误文字和标准错误里的关键词认。无论被拒的回合是否已经干了活，它都**不花 `retries`**，也**不会让任务 `blocked`**：
 
-- **一轮**是把派发链（`modelChain` → `modelFallbacks`）从头走一遍，每个模型试一次；被拒就立刻换下一个。每一轮都从链首开始；`chainCycles` 与配额退避只在一轮之内生效。
+- **一轮**是把派发链（`modelChain` → `modelFallbacks`）从头走一遍，每个模型试一次；被拒就立刻换下一个。每一轮都从链首开始；`chainCycles`（默认 0）只在一轮之内生效：到达链尾后是否回头再走一遍。拒绝的措辞不改变任何处理——没有单独的配额分支，也不在派发之间插入退避等待。
 - 一轮里每个模型都拒绝（或都还在共享冷却窗口内），这次 attempt 结束：任务回到 `open`，带一份**推迟记录** `tasks/<id>/model-wait.json`——轮次（跨进程累计，见下一条）、第一次被拒的时间、每个模型的拒绝原话、下次可领取时间（`modelCooldownMs`，默认 60 秒）。时间没到之前，调度器和领取处都不会碰它，和依赖没完成时一样。
 - `run` 在没有别的任务可跑时，等到最近的下一次时间再来一轮（等之前打印一行 `[<id>] model-wait waiting …`）；`watch` 每 30 秒醒一次，同样只靠领取处的这道门。看板级共享冷却表 `.taskctl/model-cooldowns.json` 只负责「窗口内别再撞同一个模型」，不再造成 `blocked`，也**不当作证据**。只有任务自己被拒的那一轮才计数；整个链都因为别的任务的拒绝而在冷却、于是什么都没派发的那一次不计数，它的下次时间是这些窗口里最早到期的那个。
 - 连续 `modelRounds` 轮（默认 4，约 4–5 分钟）没有任何模型接受之后，attempt 自己**不做判断**，只把轮次记下。控制器等到没有任何尝试在跑时才看这次执行自己的证据：**期间有没有任务成功过一个回合，以及成功的是不是本任务链上的模型。** 另一个任务的回合正在跑时就先等它结算——它可能就是证据。
@@ -582,7 +582,7 @@ taskctl retry --task <id>       # 归档旧证据后重开；仅在 attempt 已 
 
 链被改过（比如主模型换了一个）时，旧位置不会悄悄指向另一个备用模型：位置里记的是当时选中的模型名，对不上就从链首开始。显式 `chainCycles` 在一轮之内的重探仍按原语义执行。
 
-看板级 `.taskctl/model-cooldowns.json` 还会跨 Task、跨 run 记录模型拒绝与下一可探测时间。冷却期间不再发起已知拒绝，换到不同健康模型时不做无意义退避；到期才重探，成功清除。手工 retry 不清这张表，显式 `chainCycles` 在本任务内的重探仍按原语义执行。
+看板级 `.taskctl/model-cooldowns.json` 还会跨 Task、跨 run 记录模型拒绝与下一可探测时间。冷却期间不再发起已知拒绝：换到不同健康模型时没有等待，同一模型的重探（`chainCycles`）也要等到窗口到期或显式重探；成功即清除。手工 retry 不清这张表，显式 `chainCycles` 在本任务内的重探仍按原语义执行。
 
 **Windows 下 spawn opencode 失败** —— npm 全局安装的 `opencode` 是 `.cmd` shim，`shell:false` 无法启动。在 `taskctl.json` 里把 `opencodeBin` 指向真实 exe（见上文表格）。
 

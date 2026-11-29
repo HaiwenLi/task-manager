@@ -74,7 +74,7 @@ const passingReview: WorkerDeps["review"] = async () => ({
 function config(overrides: Partial<WorkerConfig> = {}): WorkerConfig {
   return {
     tasksDir: tasks, workdir: work, agent: "fixture", model: CHAIN[0], modelChain: CHAIN,
-    contextThreshold: 0.8, retryLimit: 1, lockTtlMs: 5_000, heartbeatMs: 50, quotaBackoffMs: [0],
+    contextThreshold: 0.8, retryLimit: 1, lockTtlMs: 5_000, heartbeatMs: 50,
     // Rounds run back to back in these tests; the window is asserted on its own.
     modelCooldownMs: 0, ...overrides,
   };

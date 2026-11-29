@@ -40,7 +40,7 @@ describe("shared model cooldown", () => {
   it("expires on the injected clock, survives manual retry, and clears on success", async () => {
     const now = new Date("2026-11-24T00:00:00.000Z");
     await noteModelRefusal(tasks, "q/one", {
-      reason: "weekly limit", category: "quota", cooldownMs: 900_000, now,
+      reason: "weekly limit", cooldownMs: 900_000, now,
     });
     expect(await modelCooldown(tasks, "q/one", new Date("2026-11-24T00:14:59.000Z"))).toMatchObject({ reason: "weekly limit" });
     expect(await modelCooldown(tasks, "q/one", new Date("2026-11-24T00:15:00.000Z"))).toBeNull();
@@ -65,7 +65,7 @@ describe("shared model cooldown", () => {
     await seed("b");
     const cfg: WorkerConfig = {
       tasksDir: tasks, workdir: work, agent: "fixture", model: "q/one", modelChain: ["q/one", "q/two"],
-      modelCooldownMs: 900_000, quotaBackoffMs: [0], contextThreshold: 0.8,
+      modelCooldownMs: 900_000, contextThreshold: 0.8,
       retryLimit: 1, lockTtlMs: 5_000, heartbeatMs: 50,
     };
     const review = async () => ({ verdict: "pass" as const, criteria: [{ id: "C1", pass: true, evidence: "ok" }], externalChanges: [], defects: [], summary: "ok" });

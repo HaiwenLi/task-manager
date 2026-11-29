@@ -1,11 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentAdapter, PromptResult } from "../src/adapters/types.js";
-import { classifyDispatchFailure, matchesQuotaHint } from "../src/dispatch.js";
 import { latestNote } from "../src/handoff.js";
 import { journalTail } from "../src/journal.js";
+import { modelCooldown } from "../src/model-cooldown.js";
 import { readModelWait } from "../src/model-wait.js";
 import { configChain, chainPosition, resetRotation, rotateModel, type ModelRotation } from "../src/models.js";
 import type { ReviewResult } from "../src/review.js";
@@ -39,8 +39,6 @@ function config(overrides: Partial<WorkerConfig> = {}): WorkerConfig {
   return {
     tasksDir: tasks, workdir: cwd, agent: "fixture", contextThreshold: 0.8,
     retryLimit: 1, lockTtlMs: 5_000, heartbeatMs: 50,
-    // No waiting in tests: the schedule is asserted on its own below.
-    quotaBackoffMs: [0],
     ...overrides,
   };
 }
@@ -132,38 +130,7 @@ describe("the chain walk in memory", () => {
   });
 });
 
-describe("quota classification", () => {
-  it("reads a hint word as quota even for a slow, chatty turn", () => {
-    expect(classifyDispatchFailure({
-      failure: "provider", exitCode: 1, durationMs: 60_000, tokens: 900,
-      output: "429 Too Many Requests: quota exceeded",
-    })).toBe("quota");
-  });
-
-  it("reads a fast, zero-token refusal as quota even without a hint word", () => {
-    expect(classifyDispatchFailure({
-      failure: "provider", exitCode: 1, durationMs: 400, tokens: 0, output: "request failed",
-    })).toBe("quota");
-  });
-
-  it("leaves a refusal that did work, or is not a provider refusal, on the ordinary path", () => {
-    expect(classifyDispatchFailure({
-      failure: "provider", exitCode: 1, durationMs: 60_000, tokens: 5_000, output: "model overloaded",
-    })).toBe("provider");
-    expect(classifyDispatchFailure({
-      exitCode: 1, durationMs: 100, tokens: 0, output: "weekly limit",
-    })).toBeUndefined();
-  });
-
-  it("matches the documented hint vocabulary", () => {
-    for (const word of ["weekly limit", "usage limit", "rate limit", "quota", "credit", "balance"]) {
-      expect(matchesQuotaHint(`Error: ${word} reached`)).toBe(true);
-    }
-    expect(matchesQuotaHint("Error: model not found")).toBe(false);
-  });
-});
-
-describe("dispatch on a quota refusal", () => {
+describe("dispatch on a refusal", () => {
   it("advances the chain without spending a retry, and finishes on a funded model", async () => {
     const events: WorkerEvent[] = [];
     const { adapter: agent, seen } = adapter({
@@ -181,15 +148,20 @@ describe("dispatch on a quota refusal", () => {
     expect(task.status).toBe("done");
   });
 
-  it("does not sleep after selecting a different healthy model", async () => {
-    const { adapter: agent } = adapter({ "q/one": quotaRefusal(), "q/two": "done" });
-    const timers = vi.spyOn(globalThis, "setTimeout");
-    try {
-      await expect(run(agent, [], { model: "q/one", modelChain: ["q/one", "q/two"], quotaBackoffMs: [200] })).resolves.toBe("done");
-      expect(timers.mock.calls.map((call) => call[1])).not.toContain(200);
-    } finally {
-      timers.mockRestore();
-    }
+  it("gives a refusal that mentions an allowance no branch of its own", async () => {
+    const events: WorkerEvent[] = [];
+    const { adapter: agent, seen } = adapter({ "q/one": quotaRefusal(), "q/two": "done" });
+
+    expect(await run(agent, events, { model: "q/one", modelChain: ["q/one", "q/two"] })).toBe("done");
+
+    expect(seen).toEqual(["q/one", "q/two"]);
+    // One line about the handover. The allowance wording gets no event and no
+    // pause of its own: a refusal is a refusal, whatever it says (design §6).
+    expect(events.filter((event) => event.type === "model-fallback").map((event) => event.detail))
+      .toEqual(["worker: q/one -> q/two"]);
+    expect((await journalTail(tasks, "a", 20)).join("\n")).toContain("turn rejected on q/one");
+    // The shared table records what happened, not a kind the code acts on.
+    expect((await modelCooldown(tasks, "q/one"))?.category).toBe("provider");
   });
 
   it("defers instead of blocking when the chain is spent, retries untouched", async () => {

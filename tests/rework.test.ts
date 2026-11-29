@@ -610,7 +610,7 @@ describe("a rework owed beyond the turn that follows", () => {
   it("survives a model switch: the session opened on the next model is pointed at the same document", async () => {
     await seed();
     const { turns, adapter } = recorder((turn, args) => (turn === 2 && args.model === "w/one" ? refusal : undefined));
-    const cfg = config({ model: "w/one", modelFallbacks: ["q/two"], quotaBackoffMs: [0] });
+    const cfg = config({ model: "w/one", modelFallbacks: ["q/two"] });
 
     expect(await runTask(cfg, { store, adapter, acceptance: gate(failed, passed), review: async () => passVerdict }, await store.get("a"), "w1")).toBe("done");
 

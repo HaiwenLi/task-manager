@@ -72,7 +72,7 @@ afterEach(async () => {
 function config(...chain: string[]): WorkerConfig {
   return {
     tasksDir: tasks, workdir: work, agent: "fixture", model: "q/one", modelChain: chain,
-    modelCooldownMs: 900_000, quotaBackoffMs: [0], contextThreshold: 0.8,
+    modelCooldownMs: 900_000, contextThreshold: 0.8,
     retryLimit: 1, lockTtlMs: 5_000, heartbeatMs: 5,
   };
 }
