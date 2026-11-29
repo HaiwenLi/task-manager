@@ -840,46 +840,6 @@ async function recallCommand(
  * is no failure. It takes no `--tasks-dir`: the board is the one the
  * configuration names, as it is for `run`.
  */
-/**
- * `taskctl workspace list` and `... prune`: what the cross-process reservation
- * registry holds, and which records provably have no owner left. Prune is
- * explicit (`--yes`), never takes a workspace from a live attempt, and keeps a
- * record whose marker is still there: that is a crashed owner, and its recovery
- * path is `reconcile` / `retry`, not a silent deletion.
- */
-async function workspaceCommand(
-  positionals: string[], flags: Map<string, string>, log: (line: string) => void,
-): Promise<number> {
-  const sub = positionals[0];
-  if (sub !== "list" && sub !== "prune") {
-    throw new UsageError(`unknown workspace subcommand "${sub ?? ""}" (expected list or prune)`);
-  }
-  if (positionals.length > 1) throw new UsageError(`unexpected argument "${positionals[1]}"`);
-  const registryDir = flags.get("registry");
-  if (sub === "list") {
-    const views = await listReservations(registryDir);
-    if (views.length === 0) {
-      log("no workspace reservations");
-      return 0;
-    }
-    for (const view of views) {
-      log(`${view.cwd}  attempt ${view.attemptId ?? "-"}  marker ${view.marker}`);
-    }
-    return 0;
-  }
-  if (flags.get("yes") !== "true") {
-    throw new UsageError("workspace prune removes leaked reservations; pass --yes to confirm");
-  }
-  const { removed, kept } = await pruneReservations(registryDir);
-  if (removed.length === 0) {
-    log(`no leaked workspace reservations (kept ${kept.length})`);
-    return 0;
-  }
-  log(`removed ${removed.length} leaked reservation(s); kept ${kept.length}`);
-  for (const view of removed) log(`  removed ${view.cwd}  attempt ${view.attemptId ?? "-"}`);
-  return 0;
-}
-
 async function modelsCommand(flags: Map<string, string>, deps: CliDeps, log: (line: string) => void): Promise<number> {
   const cfg = await configFor(flags);
   const adapter = deps.adapter ?? new OpenCodeAdapter({ bin: cfg.opencodeBin });
@@ -914,6 +874,51 @@ async function modelsCommand(flags: Map<string, string>, deps: CliDeps, log: (li
     for (const line of lines.split("\n")) log(line);
   }
   return verdicts.some((verdict) => !verdict.allowed) ? 1 : 0;
+}
+
+/**
+ * `taskctl workspace list` and `... prune`: what the cross-process reservation
+ * registry holds, and which records provably have no owner left. Prune is
+ * explicit (`--yes`), never takes a workspace from a live attempt, and keeps a
+ * record whose marker is still there: that is a crashed owner, and its recovery
+ * path is `reconcile` / `retry`, not a silent deletion.
+ *
+ * Basis: three leaked records with a stale lock dir once wedged a workspace for
+ * 25 minutes and only hands could clear it (`docs/backlog.md` §3, the
+ * 2026-11-17 finding; the same incident is noted in `reserveWorkspace`'s
+ * cleanup arm). The listing is read-only; `prune` is the manual half.
+ */
+async function workspaceCommand(
+  positionals: string[], flags: Map<string, string>, log: (line: string) => void,
+): Promise<number> {
+  const sub = positionals[0];
+  if (sub !== "list" && sub !== "prune") {
+    throw new UsageError(`unknown workspace subcommand "${sub ?? ""}" (expected list or prune)`);
+  }
+  if (positionals.length > 1) throw new UsageError(`unexpected argument "${positionals[1]}"`);
+  const registryDir = flags.get("registry");
+  if (sub === "list") {
+    const views = await listReservations(registryDir);
+    if (views.length === 0) {
+      log("no workspace reservations");
+      return 0;
+    }
+    for (const view of views) {
+      log(`${view.cwd}  attempt ${view.attemptId ?? "-"}  marker ${view.marker}`);
+    }
+    return 0;
+  }
+  if (flags.get("yes") !== "true") {
+    throw new UsageError("workspace prune removes leaked reservations; pass --yes to confirm");
+  }
+  const { removed, kept } = await pruneReservations(registryDir);
+  if (removed.length === 0) {
+    log(`no leaked workspace reservations (kept ${kept.length})`);
+    return 0;
+  }
+  log(`removed ${removed.length} leaked reservation(s); kept ${kept.length}`);
+  for (const view of removed) log(`  removed ${view.cwd}  attempt ${view.attemptId ?? "-"}`);
+  return 0;
 }
 
 /** `taskctl stop [--now]` — request a drain; `--now` also asks for running work to be interrupted. Never signals a process itself. */

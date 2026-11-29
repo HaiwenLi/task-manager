@@ -110,6 +110,23 @@ describe("taskctl workspace", () => {
     expect(await records()).toHaveLength(1);
   });
 
+  it("keeps a reservation whose marker is there but half-written", async () => {
+    const one = join(root, "one");
+    await reserve(one, "attempt-one");
+    const [record] = await records();
+    // A writer died between creating the marker and finishing its content: the
+    // file is still its marker, so the record must survive the prune (§4).
+    await writeFile(markerPath(one, record!.token), "{ not json", "utf8");
+
+    expect(await run(["workspace", "list"])).toBe(0);
+    expect(lines.join("\n")).toContain("marker present");
+    lines.length = 0;
+
+    expect(await run(["workspace", "prune", "--yes"])).toBe(0);
+    expect(lines.join("\n")).toContain("no leaked workspace reservations");
+    expect(await records()).toHaveLength(1);
+  });
+
   it("fails closed on a registry it cannot read, and changes nothing", async () => {
     const one = join(root, "one");
     await reserve(one, "attempt-one");

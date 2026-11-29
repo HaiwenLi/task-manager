@@ -322,18 +322,24 @@ async function viewOf(record: ReservationRecord): Promise<ReservationView> {
   return { ...record, attemptId, marker: "present" };
 }
 
+/** True when the registry directory is there; a missing one is no reservations, and no error. */
+async function registryPresent(registryDir: string): Promise<boolean> {
+  try {
+    await readdir(registryDir);
+    return true;
+  } catch (error) {
+    if (code(error) === "ENOENT") return false;
+    throw error;
+  }
+}
+
 /**
  * Every reservation in the registry, with what each one's marker says. A
  * missing registry is no reservations; a corrupt one throws, because "free" is
  * not a conclusion a failed read may produce. Never writes.
  */
 export async function listReservations(registryDir: string = DEFAULT_REGISTRY): Promise<ReservationView[]> {
-  try {
-    await readdir(registryDir);
-  } catch (error) {
-    if (code(error) === "ENOENT") return [];
-    throw error;
-  }
+  if (!await registryPresent(registryDir)) return [];
   return Promise.all((await readRegistry(registryDir)).map(viewOf));
 }
 
@@ -343,17 +349,17 @@ export async function listReservations(registryDir: string = DEFAULT_REGISTRY): 
  * no longer exists. A record whose marker is there is kept, even if its process
  * died — that is the reconcile path, not this one. Runs under the registry
  * mutex and re-reads first, like every other writer.
+ *
+ * Basis: three leaked records with a stale lock dir once wedged a workspace for
+ * 25 minutes; only hands could clear it (`docs/backlog.md` §3, the 2026-11-17
+ * finding, and the same incident `reserveWorkspace`'s cleanup arm names). The
+ * manual half exists because that repair should not need a text editor.
  */
 export async function pruneReservations(
   registryDir: string = DEFAULT_REGISTRY,
   mutexWaitMs: number = REGISTRY_MUTEX_WAIT_MS,
 ): Promise<{ removed: ReservationView[]; kept: ReservationView[] }> {
-  try {
-    await readdir(registryDir);
-  } catch (error) {
-    if (code(error) === "ENOENT") return { removed: [], kept: [] };
-    throw error;
-  }
+  if (!await registryPresent(registryDir)) return { removed: [], kept: [] };
   return withRegistryMutex(registryDir, async () => {
     const records = await readRegistry(registryDir);
     const views = await Promise.all(records.map(viewOf));

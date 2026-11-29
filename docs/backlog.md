@@ -83,7 +83,7 @@
 | 项 | 量 | 说明 |
 | --- | --- | --- |
 | `taskctl retry --reset-sessions` | 0.3 天 | 因**会话预算耗尽**而 blocked 的任务，`retry` 只重置计数、不重置会话链，重开后立刻再 blocked。是个死循环，但只影响这一类 blocked |
-| ~~`taskctl workspace list` / `prune`~~ | ~~0.5 天~~ | **2026-11-29 已做**：`taskctl workspace list` 列出注册表（路径、attempt、marker），`taskctl workspace prune --yes` 只清 marker 已不在的泄漏记录；marker 还在的留给 `reconcile` / `retry`。`prune` 必须显式 `--yes`，不自动抢 |
+| ~~`taskctl workspace list` / `prune`~~ | ~~0.5 天~~ | **2026-11-29 已做**（`afb471c`；随后 `c5c3f72` 修正一处文档引用）：`taskctl workspace list` 列出注册表（路径、attempt、marker），`taskctl workspace prune --yes` 只清 marker 已不在的泄漏记录；marker 还在的留给 `reconcile` / `retry`。`prune` 必须显式 `--yes`，不自动抢 |
 | 注册表错误分类 | 0.3 天 | 注册表损坏时 `reservationsFor()` fail closed 抛错（安全），但 `reconcile` 会把栈打给用户而不是给一个结论 |
 | 预留三态 | 0.3 天 | Git 元数据读不出来时退化为纯路径比较，诊断会误报"无预留"。正确形状：`known-common` / `known-no-common` / `unknown` → `unknown` 映射到 `manual-review` |
 | provider 退避 | 0.2 天 | 降级链只有"换模型"，链走完就按 `retryLimit` 计失败，没有等待重试 |
