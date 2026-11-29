@@ -219,6 +219,8 @@ taskctl spec --task <id>    看稿
 taskctl split --task <id> [--apply]   把 draft 的复杂任务拆成子任务并整合；加 --apply 才发布
 taskctl answer --task <id> --file <answers.md>   回答 questions.md（needs-information 时）
 taskctl models --config taskctl.json   开跑之前看预算护栏的判定：逐条列出，有模型被拒就退出码 1（实际派发只走放行的条目，见上）
+taskctl workspace list   跨进程工作区预留（`%TEMP%\opencode\taskctl-workspaces`）里有什么：路径、attempt、marker 是否还在
+taskctl workspace prune --yes   只清掉「marker 已不在」的泄漏记录；marker 还在的一律留着（那是 reconcile / retry 的事），不加 --yes 不执行
 taskctl approve --task <id> 签字 → open
 taskctl run                 并发执行 → 验收命令 → 独立复核 → done / 返工 / 等放行
 taskctl run --batch C,B,A   严格按给定顺序跑连续批次；每项仍独立领取、验收、留证；因模型窗口推迟而停在半途时打印下次时间并退出 4（未跑完）
@@ -469,7 +471,7 @@ watch 严格串行，不读 `parallel`。调度边界出错——某个已注册
 
   边界：taskctl 不验证命令在 check 模式下**真的**没写文件——写了又没进 `artifactIgnore`，照样判 drift 拦下（fail closed）。check 模式的合规是命令作者的责任。
 
-工作目录预留同时保存在 `<workdir>/.taskctl-workspace.lock/` 和用户临时目录 `opencode/taskctl-workspaces/reservations.json`。注册表检查父子目录及 Git 元数据路径的重叠，即使运行期间执行 `git init` / 新建 linked worktree 也不能绕过既有预留。只删本地锁不会清除不确定执行的预留。
+工作目录预留同时保存在 `<workdir>/.taskctl-workspace.lock/` 和用户临时目录 `opencode/taskctl-workspaces/reservations.json`。注册表检查父子目录及 Git 元数据路径的重叠，即使运行期间执行 `git init` / 新建 linked worktree 也不能绕过既有预留。只删本地锁不会清除不确定执行的预留。`taskctl workspace list` 列出注册表里的每一条（路径、attempt、marker 是否还在）；`taskctl workspace prune --yes` 只清掉 marker 已不在的泄漏记录，marker 还在的一律保留——那是崩溃后要人工核实的预留，走 `reconcile` / `retry`，不是删除。
 
 ### taskctl findings — 把一次真实任务的摩擦抽成草稿
 
@@ -572,7 +574,7 @@ taskctl retry --task <id>       # 归档旧证据后重开；仅在 attempt 已 
 
 **在 PowerShell 里按 Ctrl-C 之前，别把控制器的输出接进管道或重定向** —— 用 `| Tee-Object`、`> log`、`*> file` 接住 `run` / `watch` 的输出时，按键被处理（控制器照常打出 `SIGINT received`）之后，PowerShell 随即把这条原生命令当作自己管道的一员杀掉（2026-11-27 实测，pwsh 7.6.10 与 Windows PowerShell 5.1）：pwsh 7.6.10 上真 taskctl 的提示符 0.37 秒就回来、`$LASTEXITCODE` 是 `-1`（同一格换上替身入口是 0.38 秒，Windows PowerShell 5.1 上的替身入口是 0.47 秒，退出码同样是 `-1`），停止请求文件没写，`attempt.json` 停在 `active`，任务停在 `running`，`watch.lock` 残留，回合的 worker 进程也留在那里。同一个假入口被杀得一模一样，所以这是 PowerShell 的行为，不是 taskctl 的；但它留下的是一个未结算的尝试——按上文「worker 崩溃 / 不确定执行」处理，`retry` 会拒绝，不会被当成干净的停止。要留输出，就别把命令接进管道或重定向：`run` 有 `--log <file>`；`watch` 和 `retry --review-only` 没有这个选项（`watch --log` 被当作未知选项拒绝、退出 2），它们每个任务的事件行照旧写进 `tasks/<id>/logs/run-<时间>.log`，而控制器自己的行——例如 `[watch] stopped by the operator: a; run again to continue`——只打到控制台、不在任何文件里。
 
-人工修改共享预留注册表之前，先停止所有使用该注册表的 taskctl 控制器；仅处理已核对身份的那条预留及其本地标记，不清空其他任务的记录。当前没有自动“强制恢复”命令。缺少验收造成的普通待审则补上验收并重开任务即可，不需要清理已正常释放的预留。
+人工修改共享预留注册表之前，先停止所有使用该注册表的 taskctl 控制器；仅处理已核对身份的那条预留及其本地标记，不清空其他任务的记录。没有自动“强制恢复”命令：`taskctl workspace prune --yes` 只清 marker 已不在的记录，不会动仍有 marker 的预留。缺少验收造成的普通待审则补上验收并重开任务即可，不需要清理已正常释放的预留。
 
 **回合 / 验收超时** —— 单回合默认 30 分钟、验收 10 分钟。请求停止并确认停止后才允许计失败重试；无法确认则阻塞并保留工作目录预留。OpenCode CLI 被杀不代表其独立后端会话已停，因此 OpenCode 回合被中断按不确定处理，须人工核实。真实后端的取消已于 2026-11-27 在 opencode v2.4.2 上验证：由控制器发起的停止会让服务确认被切断的会话已经 idle，确认不了时才记 `uncertain`（`scripts/live-stop.ps1 -Live`，17 项 PASS）。
 

@@ -286,6 +286,85 @@ export async function reservationsFor(
   });
 }
 
+/** One reservation as an operator sees it: the record, plus the two local facts that say whether anyone still owns it. */
+export type ReservationView = {
+  token: string;
+  cwd: string;
+  gitCommonDir: string | null;
+  /** The attempt that wrote it, when the marker is readable; null otherwise. */
+  attemptId: string | null;
+  /**
+   * `present` when the local lock marker is there, `missing` when only the
+   * record is left. A marker that exists but cannot be parsed still counts as
+   * present: ownership is never concluded from a failed read.
+   */
+  marker: "present" | "missing";
+};
+
+async function viewOf(record: ReservationRecord): Promise<ReservationView> {
+  const marker = join(record.cwd, LOCK_NAME, `${record.token}.json`);
+  let raw: string;
+  try {
+    raw = await readFile(marker, "utf8");
+  } catch (error) {
+    if (code(error) === "ENOENT" || code(error) === "ENOTDIR") {
+      return { ...record, attemptId: null, marker: "missing" };
+    }
+    throw error;
+  }
+  let attemptId: string | null = null;
+  try {
+    const parsed = JSON.parse(raw) as { attemptId?: unknown };
+    if (typeof parsed.attemptId === "string") attemptId = parsed.attemptId;
+  } catch {
+    // A half-written marker is still someone's marker.
+  }
+  return { ...record, attemptId, marker: "present" };
+}
+
+/**
+ * Every reservation in the registry, with what each one's marker says. A
+ * missing registry is no reservations; a corrupt one throws, because "free" is
+ * not a conclusion a failed read may produce. Never writes.
+ */
+export async function listReservations(registryDir: string = DEFAULT_REGISTRY): Promise<ReservationView[]> {
+  try {
+    await readdir(registryDir);
+  } catch (error) {
+    if (code(error) === "ENOENT") return [];
+    throw error;
+  }
+  return Promise.all((await readRegistry(registryDir)).map(viewOf));
+}
+
+/**
+ * Drop the records that provably have no owner: the local marker is gone (a
+ * crash after the marker cleanup, or a leaked record), or the workspace itself
+ * no longer exists. A record whose marker is there is kept, even if its process
+ * died — that is the reconcile path, not this one. Runs under the registry
+ * mutex and re-reads first, like every other writer.
+ */
+export async function pruneReservations(
+  registryDir: string = DEFAULT_REGISTRY,
+  mutexWaitMs: number = REGISTRY_MUTEX_WAIT_MS,
+): Promise<{ removed: ReservationView[]; kept: ReservationView[] }> {
+  try {
+    await readdir(registryDir);
+  } catch (error) {
+    if (code(error) === "ENOENT") return { removed: [], kept: [] };
+    throw error;
+  }
+  return withRegistryMutex(registryDir, async () => {
+    const records = await readRegistry(registryDir);
+    const views = await Promise.all(records.map(viewOf));
+    const removed = views.filter((view) => view.marker === "missing");
+    if (removed.length === 0) return { removed, kept: views };
+    const gone = new Set(removed.map((view) => view.token));
+    await writeRegistry(registryDir, records.filter((record) => !gone.has(record.token)));
+    return { removed, kept: views.filter((view) => !gone.has(view.token)) };
+  }, mutexWaitMs);
+}
+
 /**
  * Translate one ignore pattern into an anchored RegExp over workspace-relative
  * posix paths. A `*` stays inside one segment, `?` matches one non-separator
