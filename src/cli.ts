@@ -36,7 +36,7 @@ import { runSelfCheck } from "./self-check.js";
 import { runBatch } from "./batch.js";
 import { judgeRefs, policyOf, renderVerdicts, reviewerModels, workerModels, type ModelVerdict } from "./budget.js";
 import { directModel } from "./models.js";
-import { modelRoundsOf, modelWaitHold, newRunContext, readModelWait } from "./model-wait.js";
+import { deferralChains, modelRoundsOf, modelWaitHold, newRunContext, readModelWait } from "./model-wait.js";
 import { outageReport, renderOutageReport, statusLineFromNote, stuckLines } from "./stuck.js";
 import { createStopNow, processSignalSource, requestStop, requestTaskStop, type SignalSource, type StopNow, type StopSignal } from "./stop.js";
 import { watchQueue, type WatchEnd, type WatchOptions } from "./watch.js";
@@ -1888,7 +1888,7 @@ async function retryCommand(flags: Map<string, string>, deps: CliDeps, log: (lin
     const adapter = deps.adapter ?? controllerAdapter(cfg);
     // Asked for inside a model window, the recovery is not run: the claim path
     // would hold it, and a `skipped` would say nothing. It says until when.
-    const wait = modelWaitHold(await readModelWait(tasksDir, id), newRunContext().id, modelRoundsOf(cfg), new Date());
+    const wait = modelWaitHold(await readModelWait(tasksDir, id), newRunContext().id, modelRoundsOf(cfg), new Date(), deferralChains(cfg, task));
     if (wait?.kind === "window") {
       log(`review-only recovery is held by a model window until ${wait.nextAt}; ask again then`);
       return 1;

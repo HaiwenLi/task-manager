@@ -233,10 +233,11 @@ The verdict is scoped to the task's own chain and to one controller:
 3. If every model of the chain refused in the round, the attempt ends. It spends no retry and the
    task is not `blocked`. The task stays `open` and carries a **deferral** — a per-task runtime
    record, `tasks/<id>/model-wait.json`, with the stage (`worker` or `review`), the round count for
-   that stage, the time of the first refusal, each model's refusal, and the earliest time at which
-   the task may be claimed again, `modelCooldownMs` from now. A deferral is not a status. A pass in
-   which no model refused this task, because every model was already cooling in the shared table, is
-   not a round: the task waits for the earliest expiry and the scheduler offers it again then.
+   that stage, the time of the first refusal, each model's refusal, the chain it was written on, and
+   the earliest time at which the task may be claimed again, `modelCooldownMs` from now. A deferral
+   is not a status. A pass in which no model refused this task, because every model was already
+   cooling in the shared table, is not a round: the task waits for the earliest expiry and the
+   scheduler offers it again then.
 4. While a deferral's time lies in the future, the claim path refuses the task exactly as it refuses
    one whose dependency is not done. `run` and `watch` wait for the nearest deferral expiry when
    nothing else is runnable, then run another pass.
@@ -327,8 +328,9 @@ The report, printed by `run` and `watch` before they exit:
 - each model of the chain and the provider's reason for refusing it, one line each;
 - how many rounds were tried, and the elapsed time in seconds;
 - the tasks that are waiting and still runnable. A deferral's remaining window is honoured when the
-  run starts again: editing the chain does not clear it, so the first pass can wait up to one window
-  per task (§18, P11);
+  run starts again — but only if the chain is the one that refused: editing the chain clears the
+  deferral of every task whose chain changed, so the first pass offers it at once instead of waiting
+  out a window that belongs to models the owner has replaced (§18, P11);
 - the decision the owner has to make: to use another model, put it into `modelChain` in
   `taskctl.json`, allow it — `allowedModels` when the backend's catalogue does not report it as free
   (ADR-0012) — check it with `taskctl models`, and run again. Models outside the coding plan may be
@@ -565,7 +567,8 @@ One per item of §14:
   older version left there neither steers the round nor is rewritten, and a retry does not archive
   one; a refusal that mentions an allowance gets no event branch and no pause of its own; the watch
   queue cools a task from the board's guard record, including a refusal this queue never saw; a pass
-  that only dispatched a deferral is not counted against the run's pass budget.
+  that only dispatched a deferral is not counted against the run's pass budget; a deferral written on
+  a chain the owner replaced is not honoured, and the record is dropped.
 
 ### Gates and live checks
 
@@ -734,7 +737,6 @@ hold, and what the review removed was claims it could not carry.
 | # | What is still to build | Where the rule is written |
 |---|---|---|
 | P5 | An ordered effective dispatch chain: owner authorization stays valid without a fresh catalogue; an unauthorized tail does not refuse a safe head. | §5 |
-| P11 | Editing the chain clears the deferral windows of the tasks whose chain changed. | §7 |
 | P19 | The cooldown/lease redesign the TRIZ lens asked for: per-(task, stage, model) refusal history, and a board-level epoch-fenced probe lease so one task's refusal cannot suppress an independent task's probe. Not in this round; the scoped evidence rule above removes the false verdict it was aimed at. | §4.2, §6 |
 
 **Landed since the review.** The P16–P18 lane work, the model-trouble items above, and the Windows
@@ -749,9 +751,10 @@ log is the only store), P18 (a split child inherits the parent's lane and the sp
 example), and P6 (the chain walk is the attempt's memory; no `models.json` is written, and one an
 older version left is ignored), P7 (the quota branch is gone: a refusal switches models at once,
 whatever it says, and `src/dispatch.ts` with it), P8 (the guard's refusal has one store: the
-watch queue reads `.taskctl/guard-refusals.json` and keeps no memory of its own), and P9 (a pass
-whose every dispatch was a deferral is not progress for the pass budget). The markers in §4.2, §6,
-§9, §11 and §12 are removed, and §13 carries the regressions.
+watch queue reads `.taskctl/guard-refusals.json` and keeps no memory of its own), P9 (a pass
+whose every dispatch was a deferral is not progress for the pass budget), and P11 (a deferral names
+the chain it was written on; editing the chain clears the ones whose chain changed). The markers in
+§4.2, §6, §9, §11 and §12 are removed, and §13 carries the regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

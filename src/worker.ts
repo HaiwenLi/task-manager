@@ -34,7 +34,7 @@ import { clearModelCooldown, modelCooldown, nextModelCooldown, noteModelRefusal 
 import { clearGuardRefusal, recordGuardRefusal } from "./guard-refusals.js";
 import { clearTaskStop, type StopNow, type TaskStopNow } from "./stop.js";
 import {
-  DEFAULT_MODEL_KEY, addRefusal, chainKeys, clearModelWait, coolingRefusals, formatDuration, mergeRefusals, modelCooldownMsOf, modelKey, modelRoundsOf,
+  DEFAULT_MODEL_KEY, addRefusal, boardChains, chainKeys, clearModelWait, coolingRefusals, deferralChains, formatDuration, mergeRefusals, modelCooldownMsOf, modelKey, modelRoundsOf,
   modelWaitHolds, processRun, readModelWait, refusalReason, servedAnywhere, servedSince, writeModelWait, modelWaitHold,
   type ModelRefusal, type ModelWaitRecord, type ModelWaitStage, type RunContext,
 } from "./model-wait.js";
@@ -328,7 +328,9 @@ export async function settleExhausted(
   cfg: WorkerConfig, deps: WorkerDeps, board: readonly Task[], deferred: readonly string[], now = new Date(),
 ): Promise<{ held: string[]; outage?: { taskId: string } }> {
   const run = cfg.run ?? processRun();
-  const holds = await modelWaitHolds({ tasksDir: cfg.tasksDir, run, modelRounds: modelRoundsOf(cfg) }, deferred, now);
+  const holds = await modelWaitHolds({
+    tasksDir: cfg.tasksDir, run, modelRounds: modelRoundsOf(cfg), chains: boardChains(cfg, board),
+  }, deferred, now);
   const held: string[] = [];
   for (const id of deferred) {
     const hold = holds.get(id);
@@ -528,7 +530,9 @@ export async function runTask(
     if (!r.reviewOnly && current.status === "open" && waitReason(current, board) !== null) return "skipped";
     // A deferral holds the task exactly as an unfinished dependency does, and
     // a task whose rounds this run already spent waits for the controller's decision.
-    const hold = modelWaitHold(await readModelWait(cfg.tasksDir, task.id), r.run.id, modelRoundsOf(cfg), new Date());
+    // A window recorded on a chain the board no longer holds holds nothing
+    // (design §7, P11): the owner edited the chain to make this task runnable.
+    const hold = modelWaitHold(await readModelWait(cfg.tasksDir, task.id), r.run.id, modelRoundsOf(cfg), new Date(), deferralChains(cfg, current));
     if (hold !== null) return "skipped";
     // A task that carries preserved worker/acceptance evidence never goes back
     // through the worker: the claim resumes its review (spec 2026-11-25 §16).
@@ -1197,6 +1201,9 @@ async function refusedRound(
     : null);
   const record: ModelWaitRecord = {
     runId: r.run.id, stage, rounds, firstRefusedAt, refusals: [...refusals],
+    // Which chain refused: a later controller compares it with the board's and
+    // lets the window lapse if the owner edited the chain (design §7, P11).
+    chain: stage === "review" ? reviewerChain(r) : workerChain(r),
     nextAt: refused || earliest === undefined ? new Date(now.getTime() + modelCooldownMsOf(r.cfg)).toISOString() : earliest,
     updatedAt: now.toISOString(),
   };

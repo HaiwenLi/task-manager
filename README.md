@@ -151,7 +151,7 @@ retries: 0
 
 `schema: taskctl/v1` 是显式注册：`tasks/` 目录里可以放别的 Markdown（手抄的快照、草稿、导出的旧任务），只有声明了这一行的文件才会被调度。缺这行或 frontmatter 解析不了的文件不领取、不排期，`taskctl status` 会在看板后面单独列出 `ignored` 及原因；已注册但内容坏掉的任务仍然照常报错，不会被静默忽略。`taskctl add` 生成的文件自带这一行。
 
-辅助文件：`tasks/<id>/lock.json`（所有权与心跳）、`attempt.json`（执行事实与不确定状态）、`definition.json`（领取时写下的定义快照，本次尝试的判据）、`acceptance.json`（命令、验收模式、时间、输出、身份摘要与实际使用的模型）、`acceptance-failures.json`（连续同一验收失败的指纹与次数）、`review.json`（复核判决、模型、被容忍的外部变更与实际注入的改动证据）、`render.json`（渲染验收的逐视口测量与截图路径）、`evidence/`（截图）、`model-wait.json`（模型窗口的推迟记录：轮次、本次执行里第一次被拒的时间、每个模型的拒绝原话、下次可领取时间）、`execution-state.json`（持久升级与最近 worker session）、`review-pending.json`（只待复核的保留现场）、`classification.json`（接入分类：声明的车道与来源、信息充分性、理由）、`questions.md`（待回答的问题；存在期间不能 approve）、`split-plan.json`（拆分计划：子任务、继承字段与整合步骤）、`split-applied.json`（父任务已连接到哪份计划）、`split-plan.rejected.txt`（被拒绝的规划器原话）、`usage.jsonl`（每回合资源快照与增量）、`recall.json`（记忆召回的审计记录：查询串、命中的抽屉 id 与相似度，不复制全文）、`done.requested`（完成请求）、`logs/`（控制器逐任务日志与 worker 的 `$TASKCTL_LOG_DIR`）、`scratch/`（回合后清扫的落点，只进不出）、`sessions/0001-handoff.md`（交接笔记）、`rework.md`（返工说明：上一回合为什么被打回、要改什么；任务通过后删除，2026-11-27）。运行时记录不拥有任务状态，Markdown 仍是唯一状态源。
+辅助文件：`tasks/<id>/lock.json`（所有权与心跳）、`attempt.json`（执行事实与不确定状态）、`definition.json`（领取时写下的定义快照，本次尝试的判据）、`acceptance.json`（命令、验收模式、时间、输出、身份摘要与实际使用的模型）、`acceptance-failures.json`（连续同一验收失败的指纹与次数）、`review.json`（复核判决、模型、被容忍的外部变更与实际注入的改动证据）、`render.json`（渲染验收的逐视口测量与截图路径）、`evidence/`（截图）、`model-wait.json`（模型窗口的推迟记录：轮次、本次执行里第一次被拒的时间、每个模型的拒绝原话、写下它的那条链、下次可领取时间）、`execution-state.json`（持久升级与最近 worker session）、`review-pending.json`（只待复核的保留现场）、`classification.json`（接入分类：声明的车道与来源、信息充分性、理由）、`questions.md`（待回答的问题；存在期间不能 approve）、`split-plan.json`（拆分计划：子任务、继承字段与整合步骤）、`split-applied.json`（父任务已连接到哪份计划）、`split-plan.rejected.txt`（被拒绝的规划器原话）、`usage.jsonl`（每回合资源快照与增量）、`recall.json`（记忆召回的审计记录：查询串、命中的抽屉 id 与相似度，不复制全文）、`done.requested`（完成请求）、`logs/`（控制器逐任务日志与 worker 的 `$TASKCTL_LOG_DIR`）、`scratch/`（回合后清扫的落点，只进不出）、`sessions/0001-handoff.md`（交接笔记）、`rework.md`（返工说明：上一回合为什么被打回、要改什么；任务通过后删除，2026-11-27）。运行时记录不拥有任务状态，Markdown 仍是唯一状态源。
 
 ## 车道与验收方式
 
@@ -366,7 +366,7 @@ npx tsx src/main.ts run [--log <file>] [--config taskctl.json]
 provider 拒绝（429 / 配额 / 鉴权 / 5xx / `no-route` 等，即 adapter 标出的 `failure: "provider"`）说的是账号或模型，不是任务。adapter 先看后端给错误标的类型：标成 `provider.*` 的一律算拒绝，不看措辞；没有类型的，按错误文字和标准错误里的关键词认。无论被拒的回合是否已经干了活，它都**不花 `retries`**，也**不会让任务 `blocked`**：
 
 - **一轮**是把派发链（`modelChain` → `modelFallbacks`）从头走一遍，每个模型试一次；被拒就立刻换下一个。每一轮都从链首开始；`chainCycles`（默认 0）只在一轮之内生效：到达链尾后是否回头再走一遍。拒绝的措辞不改变任何处理——没有单独的配额分支，也不在派发之间插入退避等待。
-- 一轮里每个模型都拒绝（或都还在共享冷却窗口内），这次 attempt 结束：任务回到 `open`，带一份**推迟记录** `tasks/<id>/model-wait.json`——轮次（跨进程累计，见下一条）、第一次被拒的时间、每个模型的拒绝原话、下次可领取时间（`modelCooldownMs`，默认 60 秒）。时间没到之前，调度器和领取处都不会碰它，和依赖没完成时一样。
+- 一轮里每个模型都拒绝（或都还在共享冷却窗口内），这次 attempt 结束：任务回到 `open`，带一份**推迟记录** `tasks/<id>/model-wait.json`——轮次（跨进程累计，见下一条）、第一次被拒的时间、每个模型的拒绝原话、写下它的那条链、下次可领取时间（`modelCooldownMs`，默认 60 秒）。时间没到之前，调度器和领取处都不会碰它，和依赖没完成时一样。**改链即失效**：下一次 `run` / `watch` / `retry --review-only` 发现记录里的链与板子上现在的链不同（顺序也算），就删掉这份记录、立刻重新派发——窗口属于被换掉的那几个模型，不该再等；旧的、没有链字段的记录照常按窗口处理。
 - `run` 在没有别的任务可跑时，等到最近的下一次时间再来一轮（等之前打印一行 `[<id>] model-wait waiting …`）；`watch` 每 30 秒醒一次，同样只靠领取处的这道门。看板级共享冷却表 `.taskctl/model-cooldowns.json` 只负责「窗口内别再撞同一个模型」，不再造成 `blocked`，也**不当作证据**。只有任务自己被拒的那一轮才计数；整个链都因为别的任务的拒绝而在冷却、于是什么都没派发的那一次不计数，它的下次时间是这些窗口里最早到期的那个。
 - 连续 `modelRounds` 轮（默认 4，约 4–5 分钟）没有任何模型接受之后，attempt 自己**不做判断**，只把轮次记下。控制器等到没有任何尝试在跑时才看这次执行自己的证据：**期间有没有任务成功过一个回合，以及成功的是不是本任务链上的模型。** 另一个任务的回合正在跑时就先等它结算——它可能就是证据。
   - 在本任务的链上成功过：模型是好的，问题在这个任务自己。只把它 `blocked`，交接笔记逐个写出每个模型和它的拒绝原话；依赖它的任务照常等，其余任务继续。

@@ -24,6 +24,7 @@ import {
   modelWaitHolds,
   newRunContext,
   processRun,
+  pruneModelWaits,
   readModelWait,
   refusalReason,
   servedAnywhere,
@@ -125,6 +126,47 @@ describe("what holds a task back", () => {
   it("lets another run offer a spent deferral once its window has passed", () => {
     expect(modelWaitHold(record({ rounds: MODEL_ROUNDS_DEFAULT }), "another-run", 4, new Date(T0.getTime() + 60_000))).toBeNull();
     expect(modelWaitHold(record({ rounds: 4 }), "another-run", 4, T0)).toMatchObject({ kind: "window" });
+  });
+
+  it("does not honour a window written on a chain the board no longer holds", () => {
+    const stale = record({ chain: ["q/one"] });
+    const replaced = { worker: ["q/two"], review: ["q/two"] };
+    // The owner edited the chain: the window belongs to a model that is gone.
+    expect(modelWaitHold(stale, run.id, 4, T0, replaced)).toBeNull();
+    // The same chain still holds it.
+    expect(modelWaitHold(stale, run.id, 4, T0, { worker: ["q/one"], review: ["q/one"] }))
+      .toEqual({ kind: "window", nextAt: iso(60_000), rounds: 1 });
+    // Order is part of the chain: the head is what is tried first.
+    expect(modelWaitHold(record({ chain: ["q/one", "q/two"] }), run.id, 4, T0, { worker: ["q/two", "q/one"], review: [] })).toBeNull();
+    // A record an older version wrote carries no chain: the window is all there is.
+    expect(modelWaitHold(record(), run.id, 4, T0, replaced)).toMatchObject({ kind: "window" });
+    // The reviewer's stage is judged against the reviewer chain it was written on.
+    const review = record({ stage: "review", chain: ["r/one"] });
+    expect(modelWaitHold(review, run.id, 4, T0, { worker: ["w/one"], review: ["r/two"] })).toBeNull();
+    expect(modelWaitHold(review, run.id, 4, T0, { worker: ["w/one"], review: ["r/one"] })).toMatchObject({ kind: "window" });
+  });
+
+  it("drops a deferral written on a chain the board replaced, and keeps the others", async () => {
+    await writeModelWait(tasks, "a", record({ chain: ["q/one"] }));
+    await writeModelWait(tasks, "b", record({ chain: ["q/two"] }));
+    await writeModelWait(tasks, "c", record());
+    await writeModelWait(tasks, "d", record({ chain: ["q/one"] }));
+
+    await pruneModelWaits({
+      tasksDir: tasks, run, modelRounds: 4,
+      chains: (id) => (id === "d" ? undefined : { worker: ["q/two"], review: ["q/two"] }),
+    }, [{ id: "a", status: "open" }, { id: "b", status: "open" }, { id: "c", status: "open" }, { id: "d", status: "open" }]);
+
+    expect(await readModelWait(tasks, "a")).toBeNull();
+    expect(await readModelWait(tasks, "b")).not.toBeNull();
+    expect(await readModelWait(tasks, "c")).not.toBeNull();
+    expect(await readModelWait(tasks, "d")).not.toBeNull();
+    // A blocked task's deferral is evidence for its retry, not a window to drop.
+    await writeModelWait(tasks, "e", record({ chain: ["q/one"] }));
+    await pruneModelWaits({
+      tasksDir: tasks, modelRounds: 4, chains: () => ({ worker: ["q/two"], review: ["q/two"] }),
+    }, [{ id: "e", status: "blocked" }]);
+    expect(await readModelWait(tasks, "e")).not.toBeNull();
   });
 
   it("lists the held tasks of a board, by id, and nothing else", async () => {

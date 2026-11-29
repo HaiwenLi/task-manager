@@ -212,6 +212,47 @@ describe("runScheduler and a deferral", () => {
     expect(result.blocked).toEqual(["001-a"]);
   });
 
+  it("does not wait for a window written on a chain the owner replaced", async () => {
+    await seed("001-a");
+    const run = newRunContext(START);
+    // The deferral was written on q/one; the owner has since put q/two in the
+    // chain. The window says nothing about q/two, so the first pass runs.
+    await writeModelWait(tasks, "001-a", deferral(run, {
+      chain: ["q/one"], nextAt: new Date(START.getTime() + 60_000).toISOString(),
+    }));
+    let now = START;
+    const slept: number[] = [];
+
+    const result = await runScheduler(config({ run, model: "q/two" }), { store, adapter: idle(), acceptance: failGate }, {
+      run: settle,
+      now: () => now,
+      sleep: async (ms) => { slept.push(ms); now = new Date(now.getTime() + ms); },
+    });
+
+    expect(slept).toEqual([]);
+    expect(result).toEqual({ done: ["001-a"], blocked: [], pending: [] });
+    expect(await readModelWait(tasks, "001-a")).toBeNull();
+  });
+
+  it("still honours the window when the chain is the one that refused", async () => {
+    await seed("001-a");
+    const run = newRunContext(START);
+    await writeModelWait(tasks, "001-a", deferral(run, {
+      chain: ["q/two"], nextAt: new Date(START.getTime() + 60_000).toISOString(),
+    }));
+    let now = START;
+    const slept: number[] = [];
+
+    const result = await runScheduler(config({ run, model: "q/two" }), { store, adapter: idle(), acceptance: failGate }, {
+      run: settle,
+      now: () => now,
+      sleep: async (ms) => { slept.push(ms); now = new Date(now.getTime() + ms); },
+    });
+
+    expect(slept).toEqual([60_000]);
+    expect(result).toEqual({ done: ["001-a"], blocked: [], pending: [] });
+  });
+
   it("a lapsed deferral whose claim is refused ends the run instead of spinning", async () => {
     await seed("001-a");
     await writeModelWait(tasks, "001-a", deferral(newRunContext(), { nextAt: new Date(Date.now() - 1_000).toISOString() }));

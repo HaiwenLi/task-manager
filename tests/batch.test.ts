@@ -10,7 +10,7 @@ import {
   type BatchRunOptions,
 } from "../src/batch.js";
 import { claim } from "../src/claim.js";
-import { newRunContext, processRun, writeModelWait } from "../src/model-wait.js";
+import { newRunContext, processRun, readModelWait, writeModelWait } from "../src/model-wait.js";
 import { writeRuntime, type AttemptRecord } from "../src/runtime.js";
 import { passBudget } from "../src/scheduler.js";
 import type { Task } from "../src/task-file.js";
@@ -121,6 +121,32 @@ describe("validateBatchSelection", () => {
       .catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(BatchValidationError);
     expect((error as BatchValidationError).issues.join("\n")).toContain("workdir");
+  });
+
+  it("lets a deferral lapse when the owner replaced the chain", async () => {
+    const a = eligible("a");
+    await mkdir(join(tasksDir, "a"), { recursive: true });
+    await writeModelWait(tasksDir, "a", {
+      runId: processRun().id, stage: "worker", rounds: 1, firstRefusedAt: null, refusals: [],
+      chain: ["q/one"], nextAt: new Date(Date.now() + 60_000).toISOString(), updatedAt: new Date().toISOString(),
+    });
+
+    const selected = await validateBatchSelection({ ...cfg, model: "q/two" }, ["a"], [a]);
+
+    expect(selected.map((task) => task.id)).toEqual(["a"]);
+    // The window belonged to the replaced chain: the record is gone, not held.
+    expect(await readModelWait(tasksDir, "a")).toBeNull();
+  });
+
+  it("still refuses a deferral on the chain it was written on", async () => {
+    const a = eligible("a");
+    await mkdir(join(tasksDir, "a"), { recursive: true });
+    await writeModelWait(tasksDir, "a", {
+      runId: processRun().id, stage: "worker", rounds: 1, firstRefusedAt: null, refusals: [],
+      chain: ["q/two"], nextAt: new Date(Date.now() + 60_000).toISOString(), updatedAt: new Date().toISOString(),
+    });
+
+    await expect(validateBatchSelection({ ...cfg, model: "q/two" }, ["a"], [a])).rejects.toThrow("deferred until");
   });
 
   it("rejects a live lock without trying to steal it", async () => {

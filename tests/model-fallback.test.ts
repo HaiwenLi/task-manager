@@ -182,6 +182,9 @@ describe("worker model fallback", () => {
     expect(outcome).toBe("open");
     expect(models).toEqual(["w/one", "w/two"]);
     expect((await store.get("a")).retries).toBe(0);
+    // The record names the chain that refused, so a later controller can tell
+    // whether the owner has since replaced it.
+    expect((await readModelWait(tasks, "a"))?.chain).toEqual(["w/one", "w/two"]);
   });
 
   it("skips a fallback another task already proved unavailable, without dispatching it", async () => {
@@ -305,7 +308,7 @@ describe("reviewer model fallback", () => {
     expect(models.filter((model) => model.startsWith("review:"))).toEqual(["review:r/one"]);
     expect((await store.get("a")).retries).toBe(0);
     expect((await store.get("a")).status).toBe("open");
-    expect(await readModelWait(tasks, "a")).toMatchObject({ stage: "review", rounds: 1 });
+    expect(await readModelWait(tasks, "a")).toMatchObject({ stage: "review", rounds: 1, chain: ["r/one"] });
   });
 });
 

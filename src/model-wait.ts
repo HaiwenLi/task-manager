@@ -1,6 +1,7 @@
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { modelCooldown } from "./model-cooldown.js";
+import { reviewerChain, taskChain } from "./models.js";
 import { readRuntime, writeRuntime } from "./runtime.js";
 
 /** The runtime file a deferral is written to, beside `attempt.json`. */
@@ -25,6 +26,13 @@ export type ModelWaitRecord = {
   firstRefusedAt: string | null;
   /** The latest refusal of each model tried or skipped in the last round, in the order first tried. */
   refusals: ModelRefusal[];
+  /**
+   * The chain the refusals were recorded on, in order. A window belongs to the
+   * models that refused; if the owner edits the chain, the next controller sees
+   * a different one and the window says nothing (design §7, §18 P11). Absent in
+   * a record an older version wrote, and then the window is all there is.
+   */
+  chain?: string[];
   /** Earliest time at which the task may be claimed again. */
   nextAt: string;
   updatedAt: string;
@@ -35,7 +43,46 @@ export type ModelWaitHold = { kind: "window"; nextAt: string; rounds: number } |
 /** What one `run` / `watch` / `retry` process remembers across its tasks. */
 export type RunContext = { id: string; accepted: Map<string, number> };
 
-export type ModelWaitConfig = { tasksDir: string; run?: RunContext; modelRounds?: number };
+/** The worker and reviewer chains as the board holds them now, for one task. */
+export type DeferralChains = { worker: string[]; review: string[] };
+
+export type ModelWaitConfig = {
+  tasksDir: string;
+  run?: RunContext;
+  modelRounds?: number;
+  /** The current chains of a task, when a hold or a prune must judge a changed one. */
+  chains?: (id: string) => DeferralChains | undefined;
+};
+
+/** The configuration a chain is derived from: the worker's and the reviewer's keys. */
+export type ChainConfig = {
+  model?: string;
+  modelChain?: string[];
+  modelFallbacks?: string[];
+  reviewerModel?: string;
+  reviewerModelFallbacks?: string[];
+};
+
+/** The chains a deferral's record can name, for the task as the board holds it now. */
+export function deferralChains(cfg: ChainConfig, task: { model?: string }): DeferralChains {
+  return { worker: taskChain(cfg, task), review: reviewerChain(cfg, task) };
+}
+
+/** The `chains` callback for one board: each task's chains as the board holds them now. */
+export function boardChains(
+  cfg: ChainConfig,
+  board: readonly { id: string; model?: string }[],
+): (id: string) => DeferralChains | undefined {
+  return (id) => {
+    const task = board.find((candidate) => candidate.id === id);
+    return task === undefined ? undefined : deferralChains(cfg, task);
+  };
+}
+
+/** Order matters: a reordered chain is a different chain. */
+export function sameChain(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((model, index) => model === b[index]);
+}
 
 /** A run's context: its id is its start time, so a record names the run that wrote it. */
 export function newRunContext(now: Date = new Date()): RunContext {
@@ -155,14 +202,21 @@ export async function clearModelWait(tasksDir: string, id: string): Promise<void
 }
 
 /**
- * What keeps a task from being offered now, in this order: exhausted when this
- * run itself spent the rounds; else a window while `nextAt` is later than now;
- * else nothing. Exhausted is not a verdict — it only keeps the task from being
- * offered between the attempt that ran out of rounds and the controller's
- * decision.
+ * What keeps a task from being offered now, in this order: a record written on
+ * a chain the board no longer holds says nothing, so it is no hold; then
+ * exhausted when this run itself spent the rounds; else a window while `nextAt`
+ * is later than now; else nothing. Exhausted is not a verdict — it only keeps
+ * the task from being offered between the attempt that ran out of rounds and
+ * the controller's decision.
  */
-export function modelWaitHold(record: ModelWaitRecord | null, runId: string, modelRounds: number, now: Date): ModelWaitHold | null {
+export function modelWaitHold(
+  record: ModelWaitRecord | null, runId: string, modelRounds: number, now: Date, chains?: DeferralChains,
+): ModelWaitHold | null {
   if (record === null) return null;
+  // A window belongs to the models that refused. Editing the chain clears it:
+  // waiting for a model the owner has replaced helps nobody (design §7, P11).
+  if (record.chain !== undefined && chains !== undefined
+    && !sameChain(record.chain, record.stage === "review" ? chains.review : chains.worker)) return null;
   if (record.rounds >= modelRounds && record.runId === runId) return { kind: "exhausted", rounds: record.rounds };
   const nextAt = Date.parse(record.nextAt);
   if (Number.isFinite(nextAt) && nextAt > now.getTime()) return { kind: "window", nextAt: record.nextAt, rounds: record.rounds };
@@ -176,10 +230,37 @@ export async function modelWaitHolds(cfg: ModelWaitConfig, ids: readonly string[
   const modelRounds = modelRoundsOf(cfg);
   const holds = new Map<string, ModelWaitHold>();
   records.forEach((record, index) => {
-    const hold = modelWaitHold(record, runId, modelRounds, now);
+    const hold = modelWaitHold(record, runId, modelRounds, now, cfg.chains?.(ids[index]));
     if (hold !== null) holds.set(ids[index], hold);
   });
   return holds;
+}
+
+/**
+ * Drop the deferrals written on a chain the board no longer holds: the owner
+ * edited the chain, and the window belongs to models that are gone (design §7,
+ * §18 P11). Only `open` tasks: a blocked one's deferral is evidence for the
+ * retry, and a record an older version wrote carries no chain and is kept.
+ * Never throws, and no record is rewritten unless it is dropped.
+ */
+export async function pruneModelWaits(
+  cfg: ModelWaitConfig,
+  board: readonly { id: string; status: string }[],
+): Promise<void> {
+  if (cfg.chains === undefined) return;
+  for (const task of board) {
+    if (task.status !== "open") continue;
+    try {
+      const record = await readModelWait(cfg.tasksDir, task.id);
+      const chains = cfg.chains(task.id);
+      if (record?.chain === undefined || chains === undefined) continue;
+      if (sameChain(record.chain, record.stage === "review" ? chains.review : chains.worker)) continue;
+      await clearModelWait(cfg.tasksDir, task.id);
+    } catch {
+      // Advisory: a record that cannot be cleared changes nothing here; the
+      // hold check judges the same chain again at the claim.
+    }
+  }
 }
 
 function isModelWaitRecord(value: unknown): value is ModelWaitRecord {
@@ -193,6 +274,7 @@ function isModelWaitRecord(value: unknown): value is ModelWaitRecord {
     && (typeof record.firstRefusedAt === "string" || record.firstRefusedAt === null)
     && Array.isArray(record.refusals)
     && record.refusals.every(isModelRefusal)
+    && (record.chain === undefined || (Array.isArray(record.chain) && record.chain.every((model) => typeof model === "string")))
     && typeof record.nextAt === "string"
     && typeof record.updatedAt === "string";
 }

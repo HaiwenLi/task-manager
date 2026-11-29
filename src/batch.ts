@@ -1,6 +1,6 @@
 import { lockLive } from "./claim.js";
 import { draftAncestor } from "./eligibility.js";
-import { modelWaitHolds, type ModelWaitHold } from "./model-wait.js";
+import { boardChains, modelRoundsOf, modelWaitHolds, pruneModelWaits, type ModelWaitConfig, type ModelWaitHold } from "./model-wait.js";
 import { definitionDigest, readAttempt } from "./runtime.js";
 import { readExecutionState, type WorkerSessionFact } from "./execution-state.js";
 import { assertAcyclic, passBudget, ready, taskWorkdir } from "./scheduler.js";
@@ -108,7 +108,11 @@ export async function validateBatchSelection(
 
   const normalized = ids.map((id) => id.trim());
   const byId = new Map(board.map((task) => [task.id, task]));
-  const holds = await modelWaitHolds(cfg, board.filter((task) => task.status === "open").map((task) => task.id));
+  // The chains the board holds now: a deferral written on another one is
+  // dropped before the selection is refused for it (design §7, P11).
+  const waitConfig = waitConfigOf(cfg, board);
+  await pruneModelWaits(waitConfig, board);
+  const holds = await modelWaitHolds(waitConfig, board.filter((task) => task.status === "open").map((task) => task.id));
   const selected: Task[] = [];
   const issues: string[] = [];
   const seen = new Set<string>();
@@ -141,6 +145,14 @@ export async function validateBatchSelection(
   return selected;
 }
 
+/** The holds config of one board: each task's chains as the board holds them now. */
+function waitConfigOf(cfg: WorkerConfig, board: readonly Task[]): ModelWaitConfig {
+  return {
+    tasksDir: cfg.tasksDir, run: cfg.run, modelRounds: modelRoundsOf(cfg),
+    chains: boardChains(cfg, board),
+  };
+}
+
 /** The one readiness derivation shared by automatic selection and watch's fallback head. */
 export function readyTasks(board: Task[]): Task[] {
   const done = new Set(board.filter((task) => task.status === "done").map((task) => task.id));
@@ -161,7 +173,8 @@ export async function selectAutomaticBatch(
   board: Task[],
 ): Promise<string[]> {
   assertAcyclic(board);
-  const held = await modelWaitHolds(cfg, board.filter((task) => task.status === "open").map((task) => task.id));
+  const waitConfig = waitConfigOf(cfg, board);
+  const held = await modelWaitHolds(waitConfig, board.filter((task) => task.status === "open").map((task) => task.id));
   const candidates = readyTasks(board).filter((task) => !held.has(task.id));
   const maximum = cfg.batchMaxTasks ?? 5;
   const selected: string[] = [];
