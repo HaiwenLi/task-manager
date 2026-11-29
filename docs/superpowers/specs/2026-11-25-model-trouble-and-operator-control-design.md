@@ -2,11 +2,12 @@
 
 Status: approved by the owner on 2026-11-25; **re-baselined on 2026-11-28 against the tree at
 `82d50f7`** and reviewed that evening (EGM panel; its record is §18). Parts 1–4 of §14 are built,
-except the code work §18 lists: the deferral record (`src/model-wait.ts`), the outage report and the stuck list (`src/stuck.ts`),
+and so is the code work §18 listed: the deferral record (`src/model-wait.ts`), the outage report and the stuck list (`src/stuck.ts`),
 `stop --now` and the signals (`src/stop.ts`), the rework document (`src/rework.ts`), the declared
 lane and its examples (`src/intake.ts`, `src/lanes.ts`), and the guard-refusal record
-(`src/guard-refusals.ts`). Where this text and the tree disagree, the tree is what runs; the
-disagreement is a finding, and §18 lists the ones the 2026-11-28 review found.
+(`src/guard-refusals.ts`) were built as P2–P18 on 2026-11-29; §18 keeps the record of what landed
+and the one item still to build (P19). Where this text and the tree disagree, the tree is what
+runs; the disagreement is a finding, and §18 lists the ones the 2026-11-28 review found.
 Revised the same day it was approved, after the learning loop was merged (ADR-0011, ADR-0012,
 ADR-0013), so that it builds on the budget guard instead of beside it; §17 says what that
 revision changed.
@@ -681,8 +682,9 @@ before it calls the planner. `add --quick` calls no model and is not judged (ADR
 `modelFallbacks` never supplies their model. The guard judges that backend default before dispatch.
 
 **`stop --now` also interrupts the acceptance command.** This is the owner's decision, and §9
-carries it as written: the gate's cancellation is confirmed by the process tree, and only the render
-check is still outside the contract (§9; §10, decision 10).
+carries it as written: the gate's cancellation is confirmed by the process tree, and since
+2026-11-29 so is the render check's — it is no longer outside the contract (§18 P14; §9; §10,
+decision 10).
 
 ## 17. Revision notes (2026-11-25)
 
