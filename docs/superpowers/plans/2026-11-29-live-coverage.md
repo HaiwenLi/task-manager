@@ -4,7 +4,7 @@
 
 - 现行设计：`docs/superpowers/specs/2026-11-25-model-trouble-and-operator-control-design.md`，§18 是本表的来源。
 - 三个真实后端脚本：`scripts/smoke.ps1`、`scripts/live-phase2.ps1`、`scripts/live-stop.ps1`。
-- **任何时候都不在没有所有者额度授权的情况下跑 `-Live`**；不加 `-Live` 时三个脚本只做准备工作并打印计划，不花额度。
+- **任何时候都不在没有所有者额度授权的情况下跑 `-Live`**。不加 `-Live` 时：`smoke.ps1` / `live-stop.ps1` 只做准备工作并打印计划；`live-phase2.ps1` 还会跑零派发检查，其中 P10/P11 会对探针模型 `taskctl-probe/nonexistent-model-xyz` 调一次真实 `run --batch`（立刻 turn-failed，**不派发成功回合**）。
 
 ## 读法
 
@@ -20,7 +20,7 @@
 
 | 项 | 行为（设计 §18） | 离线回归 | 今天的 Live 证据 | 缺口与最便宜的补法 |
 |---|---|---|---|---|
-| **P2** | `run` 在活着的 `watch` 锁旁拒绝启动，并说出持有者 | `tests/outage.test.ts`（live/stale watch lock） | ✅ `live-phase2.ps1` 离线段 | 🆓 空看板 `watch` + `run` |
+| **P2** | `run` 在活着的 `watch` 锁旁拒绝启动，并说出持有者 | `tests/outage.test.ts`（live/stale watch lock） | ✅ `live-phase2.ps1` 离线段（exit 1 + `live watch` + lock `worker`） | |
 | **P3** | 轮次锚定在持久记录上，重启接着数 | `tests/model-rounds.test.ts:211`、`:345` | ❌ | 🆓 若服务把不存在的模型 id 判成 provider 失败：用假模型 id 让链全拒 → 记录跨两次 `run` 累计；先做一次一次性探针确认分类 |
 | **P4** | 回合在别处被接受、但不在本任务链上 → 保持推迟、run 继续 | `tests/model-rounds.test.ts:325` | ❌ | 💸 需要 B 任务在另一个模型上成功；或在 P3 的假模型场景里让第二个任务跑真模型 |
 | **P5** | 有效派发链：被拒条目剔除并显示，绝不派发；精确授权在目录读不到时仍有效 | `tests/budget.test.ts`、`tests/budget-guard.test.ts` | ✅ `smoke.ps1` / `live-phase2.ps1` 离线段 `models` | |
@@ -42,7 +42,7 @@
 ## 结论
 
 - **仍缺真实后端证据**：P3、P4、P7、P9、P12、P13、P14、P18（及 P6/P15 需 `-Live` smoke 成功跑）。
-- **脚本已补（离线段 / smoke `-Live`）**：P2、P5、P8、P10、P11（部分）、P16、P17；P6/P15 在 `smoke.ps1 -Live`。
+- **脚本已补（离线段 / smoke `-Live`）**：P2、P5、P8、P10、P11、P16、P17；P6/P15 在 `smoke.ps1 -Live`。
 - **必须花额度**：P4、P7、P12、P14、P18；P3/P9/P11 只有在「假模型 id 被判定为 provider 失败」成立时才是零花费——先做一次一次性探针再决定。
 - **只能手工**：P13（真实 Ctrl-Break）。
 
@@ -53,4 +53,4 @@
 3. `live-stop.ps1` 增加一处 task 级 stop（P12）与一处渲染任务的取消（P14）；P13 写成手工步骤清单。
 4. 一次性探针：`taskctl-probe/nonexistent-model-xyz` 已用于 P10；同一类假模型可扩到 P3/P9 跨 `run` 计数。
 
-写脚本前先确认一件事：上面第 2 组会真的调用 CLI、真的读看板，但**不派发成功回合**；第 3 组和探针会花额度。
+第 2 组（含 P10/P11 探针）会真的调用 CLI、真的读看板，探针会碰到真实 adapter，但**不派发成功回合**；第 3 组（`live-stop.ps1 -Live`）会花额度。

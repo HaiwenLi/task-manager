@@ -1,7 +1,7 @@
 # Phase 2 有界 Live 验证：在真实 opencode 后端上检查跨任务 session 复用、watch 的发现与优雅停止，
 # 以及 run / watch 两个入口留下的逐任务证据是否一致。
 #
-#   .\scripts\live-phase2.ps1              # 只准备临时项目并做不耗额度的注册校验，不调用模型
+#   .\scripts\live-phase2.ps1              # prepare, register, and run zero-dispatch checks (probe batches turn-fail; no success round)
 #   .\scripts\live-phase2.ps1 -Live        # 真跑（会消耗模型额度：3 个 worker 回合，1 个共享 session + 1 个新 session）
 #
 # 退出码：0 全部断言通过；1 有断言失败；2 环境不满足（找不到 opencode、node 或 tsx）。
@@ -200,7 +200,7 @@ function Read-RunLog([string]$Id) {
   return [string](($files | ForEach-Object { Read-TextFile $_.FullName }) -join "`n")
 }
 
-# --- 0. 零派发检查：只碰 CLI / 看板状态，不启动成功回合 ---
+# --- 0. Zero-dispatch checks: CLI and board state only; no successful model round ---
 $p2 = New-CheckProject "check-p2" @{}
 $p2WatchOut = Join-Path $p2.Root "watch.out.log"
 $p2WatchErr = Join-Path $p2.Root "watch.err.log"
@@ -212,13 +212,18 @@ try {
   while (-not (Test-Path $p2Lock) -and (Get-Date) -lt $deadline -and -not $p2Watch.HasExited) { Start-Sleep -Milliseconds 300 }
   $p2Run = Invoke-TaskctlAt $p2.Root "run-beside-watch" "run --config taskctl.json"
   $p2Text = ($p2Run.Out + "`n" + $p2Run.Err).Trim()
-  Add-Check "P2 run refuses beside a live watch lock" ($p2Run.Code -eq 1 -and $p2Text.Contains("live watch")) "exit $($p2Run.Code); $p2Text"
+  $p2Owner = ""
+  if (Test-Path $p2Lock) {
+    try { $p2Owner = [string]((Get-Content $p2Lock -Raw | ConvertFrom-Json).worker) } catch { $p2Owner = "" }
+  }
+  $p2Ok = $p2Run.Code -eq 1 -and $p2Text.Contains("live watch") -and $p2Owner.Length -gt 0 -and $p2Text.Contains($p2Owner)
+  Add-Check "P2 run refuses beside a live watch lock" $p2Ok "exit $($p2Run.Code); owner=$p2Owner; $p2Text"
 } finally {
   $null = Invoke-TaskctlAt $p2.Root "stop-watch" "stop --tasks-dir tasks"
   if (-not $p2Watch.WaitForExit(60000)) { Stop-Process -Id $p2Watch.Id -Force }
 }
 
-# 探针模型：回合会立刻 turn-failed，跑出一条真实推迟窗口，退出 4（不跑成功回合）。
+# Probe id: the turn fails at once, a real deferral is written, batch exits 4 (no success round).
 $p10 = New-CheckProject "check-p10" @{
   model = "taskctl-probe/nonexistent-model-xyz"
   allowedModels = @("taskctl-probe/nonexistent-model-xyz")
@@ -266,7 +271,7 @@ try {
   if (-not $p8Watch.WaitForExit(60000)) { Stop-Process -Id $p8Watch.Id -Force }
 }
 
-# 与 P10 同一探针：旧链上的推迟窗口应在第一次领取时被清掉（不等 nextAt）。
+# Same probe as P10: a window written on the old chain must be dropped before the first claim.
 $p11 = New-CheckProject "check-p11" @{
   model = "taskctl-probe/nonexistent-model-xyz"
   allowedModels = @("taskctl-probe/nonexistent-model-xyz")
@@ -290,7 +295,7 @@ $p11Now = (Get-Date).ToString("o")
 $p11Run = Invoke-TaskctlAt $p11.Root "run-chain-replaced" "run --batch 001-a --config taskctl.json"
 $p11Text = ($p11Run.Out + "`n" + $p11Run.Err).Trim()
 $p11Log = Read-RunLogAt $p11.Tasks "001-a"
-# 旧链窗口若仍生效，批次校验会先退出 1；进入 run 并 claimed 说明窗口被换掉（新 deferral 会再写回文件）。
+# If the old window still held, batch validation would exit 1. A claim plus exit 4 means the window was replaced (a new deferral is then rewritten).
 $p11Ok = $p11Log.Contains("[001-a] claimed") -and $p11Run.Code -eq 4 -and -not $p11Text.Contains("invalid batch selection")
 Add-Check "P11 clears a stale deferral and claims on the new chain" $p11Ok "exit $($p11Run.Code); $p11Text; log: $p11Log"
 
