@@ -115,6 +115,17 @@ describe("a fully refused round", () => {
     expect((await readAttempt(tasks, "a"))?.phase).toBe("settled");
   });
 
+  it("records the worker chain on a worker refusal, not the reviewer's", async () => {
+    const { adapter } = allRefuse();
+
+    expect(await run(adapter, [], { reviewerModel: "r/one" })).toBe("open");
+
+    // The window belongs to the models that refused. Recording the reviewer's
+    // chain here would hide the owner's edit of the worker chain from the
+    // prune that judges this record (design §7, P11).
+    expect(await readModelWait(tasks, "a")).toMatchObject({ stage: "worker", chain: CHAIN });
+  });
+
   it("spends no retry on a refusal that came after the turn had done work", async () => {
     const { adapter, seen } = backend({ "q/one": { sessionId: "s", exitCode: 1, text: "model overloaded", failure: "provider", tokens: 5_000 } });
 

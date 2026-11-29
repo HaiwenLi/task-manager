@@ -13,6 +13,7 @@ import {
   MODEL_WAIT_FILE,
   addRefusal,
   chainKeys,
+  chainOfStage,
   clearModelWait,
   coolingRefusals,
   formatDuration,
@@ -148,6 +149,12 @@ describe("what holds a task back", () => {
     expect(modelWaitHold(review, run.id, 4, T0, { worker: ["w/one"], review: ["r/one"] })).toMatchObject({ kind: "window" });
   });
 
+  it("picks the chain of the stage a deferral was written on", () => {
+    const chains = { worker: ["w/one"], review: ["r/one"] };
+    expect(chainOfStage("worker", chains)).toEqual(["w/one"]);
+    expect(chainOfStage("review", chains)).toEqual(["r/one"]);
+  });
+
   it("drops a deferral written on a chain the board replaced, and keeps the others", async () => {
     await writeModelWait(tasks, "a", record({ chain: ["q/one"] }));
     await writeModelWait(tasks, "b", record({ chain: ["q/two"] }));
@@ -169,6 +176,16 @@ describe("what holds a task back", () => {
       tasksDir: tasks, modelRounds: 4, chains: () => ({ worker: ["q/two"], review: ["q/two"] }),
     }, [{ id: "e", status: "blocked" }]);
     expect(await readModelWait(tasks, "e")).not.toBeNull();
+    // The reviewer's stage is judged against the review chain it was written
+    // on, never the worker's: the same chain keeps it, a replaced one drops it.
+    await writeModelWait(tasks, "f", record({ stage: "review", chain: ["r/one"] }));
+    await writeModelWait(tasks, "g", record({ stage: "review", chain: ["r/one"] }));
+    const chains = (id: string) => (id === "g"
+      ? { worker: ["q/two"], review: ["r/two"] }
+      : { worker: ["q/one"], review: ["r/one"] });
+    await pruneModelWaits({ tasksDir: tasks, modelRounds: 4, chains }, [{ id: "f", status: "open" }, { id: "g", status: "open" }]);
+    expect(await readModelWait(tasks, "f")).not.toBeNull();
+    expect(await readModelWait(tasks, "g")).toBeNull();
   });
 
   it("lists the held tasks of a board, by id, and nothing else", async () => {

@@ -116,6 +116,16 @@ export function sameChain(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((model, index) => model === b[index]);
 }
 
+/**
+ * The chain a deferral's stage belongs to. One definition, because the hold
+ * check and the prune must pick the same one: a stage judged against the other
+ * role's chain either holds a task nobody waits for or drops the record of a
+ * task that is still waiting (design §7, P11).
+ */
+export function chainOfStage(stage: ModelWaitStage, chains: DeferralChains): string[] {
+  return stage === "review" ? chains.review : chains.worker;
+}
+
 /** A run's context: its id is its start time, so a record names the run that wrote it. */
 export function newRunContext(now: Date = new Date()): RunContext {
   return { id: now.toISOString(), accepted: new Map() };
@@ -248,7 +258,7 @@ export function modelWaitHold(
   // A window belongs to the models that refused. Editing the chain clears it:
   // waiting for a model the owner has replaced helps nobody (design §7, P11).
   if (record.chain !== undefined && chains !== undefined
-    && !sameChain(record.chain, record.stage === "review" ? chains.review : chains.worker)) return null;
+    && !sameChain(record.chain, chainOfStage(record.stage, chains))) return null;
   if (record.rounds >= modelRounds && record.runId === runId) return { kind: "exhausted", rounds: record.rounds };
   const nextAt = Date.parse(record.nextAt);
   if (Number.isFinite(nextAt) && nextAt > now.getTime()) return { kind: "window", nextAt: record.nextAt, rounds: record.rounds };
@@ -286,7 +296,7 @@ export async function pruneModelWaits(
       const record = await readModelWait(cfg.tasksDir, task.id);
       const chains = cfg.chains(task.id);
       if (record?.chain === undefined || chains === undefined) continue;
-      if (sameChain(record.chain, record.stage === "review" ? chains.review : chains.worker)) continue;
+      if (sameChain(record.chain, chainOfStage(record.stage, chains))) continue;
       await clearModelWait(cfg.tasksDir, task.id);
     } catch {
       // Advisory: a record that cannot be cleared changes nothing here; the

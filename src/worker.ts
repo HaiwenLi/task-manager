@@ -34,7 +34,7 @@ import { clearModelCooldown, modelCooldown, nextModelCooldown, noteModelRefusal 
 import { clearGuardRefusal, recordGuardRefusal } from "./guard-refusals.js";
 import { clearTaskStop, type StopNow, type TaskStopNow } from "./stop.js";
 import {
-  DEFAULT_MODEL_KEY, addRefusal, chainKeys, clearModelWait, coolingRefusals, deferralChains, formatDuration, mergeRefusals, modelCooldownMsOf, modelKey, modelRoundsOf,
+  DEFAULT_MODEL_KEY, addRefusal, chainKeys, chainOfStage, clearModelWait, coolingRefusals, deferralChains, formatDuration, mergeRefusals, modelCooldownMsOf, modelKey, modelRoundsOf,
   modelWaitHolds, processRun, readModelWait, refusalReason, servedAnywhere, servedSince, waitConfigOf, writeModelWait, modelWaitHold,
   type ModelRefusal, type ModelWaitRecord, type ModelWaitStage, type RunContext,
 } from "./model-wait.js";
@@ -344,7 +344,7 @@ export async function settleExhausted(
     if (record === null) continue;
     // The run's evidence decides: did any task get a turn accepted on the
     // chain that refused, after this task's first refusal?
-    const chain = chainKeys(record.stage === "review" ? configuredReviewerChain(cfg, task) : taskChain(cfg, task));
+    const chain = chainKeys(chainOfStage(record.stage, deferralChains(cfg, task)));
     const since = Date.parse(record.firstRefusedAt ?? record.updatedAt);
     const served = servedSince(run, chain, since);
     if (served !== null) {
@@ -1273,7 +1273,7 @@ async function refusedRound(
     // *declared* chain, not the guard's effective one: the record is compared
     // with what the board declares, and the guard may narrow it differently once
     // a catalogue is back.
-    chain: stage === "review" ? configuredReviewerChain(r.cfg, r.task) : taskChain(r.cfg, r.task),
+    chain: chainOfStage(stage, deferralChains(r.cfg, r.task)),
     nextAt: refused || earliest === undefined ? new Date(now.getTime() + modelCooldownMsOf(r.cfg)).toISOString() : earliest,
     updatedAt: now.toISOString(),
   };
