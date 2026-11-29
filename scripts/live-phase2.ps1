@@ -183,6 +183,11 @@ function Read-RunLogAt([string]$TasksDir, [string]$Id) {
   $files = @(Get-ChildItem $dir -Filter "run-*.log" -File)
   return [string](($files | ForEach-Object { Read-TextFile $_.FullName }) -join "`n")
 }
+function Read-WaitRounds([string]$TasksDir, [string]$Id) {
+  $path = Join-Path $TasksDir "$Id\model-wait.json"
+  if (-not (Test-Path -PathType Leaf $path)) { return -1 }
+  try { return [int]((Get-Content $path -Raw | ConvertFrom-Json).rounds) } catch { return -1 }
+}
 function Read-State([string]$Id) {
   $path = Join-Path $tasks "$Id\execution-state.json"
   if (Test-Path $path) { return Get-Content $path -Raw | ConvertFrom-Json }
@@ -240,7 +245,26 @@ $p16 = New-CheckProject "check-p16" @{}
 $addCmd = "echo.| node `"$tsx`" `"$entry`" add `"quick lane without terminal`" --quick --tasks-dir tasks --id 001-q"
 $p16Add = Invoke-CmdAt $p16.Root "add-quick-no-terminal" $addCmd
 $p16Text = ($p16Add.Out + "`n" + $p16Add.Err).Trim()
-Add-Check "P16 add --quick is rejected without a terminal" ($p16Add.Code -eq 2 -and $p16Text.Contains("--quick needs a terminal")) "exit $($p16Add.Code); $p16Text"
+$p16NoRecord = -not (Test-Path (Join-Path $p16.Tasks "001-q\classification.json"))
+Add-Check "P16 add --quick is rejected without a terminal" ($p16Add.Code -eq 2 -and $p16Text.Contains("--quick needs a terminal") -and $p16NoRecord) "exit $($p16Add.Code); classification.json present: $(-not $p16NoRecord); $p16Text"
+
+# --quick refusal writes nothing. source=script is the injected askLane seam (design §12), not a flag.
+$cliUrl = ([Uri](Join-Path $repo "src\cli.ts")).AbsoluteUri
+$p16Driver = Join-Path $p16.Root "p16-script-source.mts"
+@(
+  "import { runCli } from `"$cliUrl`";"
+  "const SPEC = `"## 目标\n改好\n## 验收标准\n- C1 可验证\n## 信息充分性\nclear\n## 分类理由\n依据明确\n## 补问\n无`";"
+  "const adapter = { prompt: async () => ({ sessionId: `"s-1`", exitCode: 0, text: SPEC }), contextUsage: async () => 0, contextLimit: async () => 0 };"
+  "const code = await runCli([`"add`", `"fix README`", `"--tasks-dir`", `"tasks`", `"--id`", `"002-s`"], { askLane: async () => `"simple`", adapter, log: () => {}, err: () => {} });"
+  "process.exit(code);"
+) | Set-Content -Path $p16Driver -Encoding utf8
+$p16Script = Invoke-CmdAt $p16.Root "add-script-source" "node `"$tsx`" `"$p16Driver`""
+$p16ClassPath = Join-Path $p16.Tasks "002-s\classification.json"
+$p16Source = ""
+if (Test-Path $p16ClassPath) {
+  try { $p16Source = [string]((Get-Content $p16ClassPath -Raw | ConvertFrom-Json).source) } catch { $p16Source = "" }
+}
+Add-Check "P16 classification.json records source script" ($p16Script.Code -eq 0 -and $p16Source -eq "script") "exit $($p16Script.Code); source=$p16Source"
 
 $p17 = New-CheckProject "check-p17" @{}
 $p17Run = Invoke-TaskctlAt $p17.Root "lanes-command" "lanes"
@@ -298,6 +322,39 @@ $p11Log = Read-RunLogAt $p11.Tasks "001-a"
 # If the old window still held, batch validation would exit 1. A claim plus exit 4 means the window was replaced (a new deferral is then rewritten).
 $p11Ok = $p11Log.Contains("[001-a] claimed") -and $p11Run.Code -eq 4 -and -not $p11Text.Contains("invalid batch selection")
 Add-Check "P11 clears a stale deferral and claims on the new chain" $p11Ok "exit $($p11Run.Code); $p11Text; log: $p11Log"
+
+# Probe rounds persist across processes; a 1 ms window lets the second run claim.
+$p3 = New-CheckProject "check-p3" @{
+  model = "taskctl-probe/nonexistent-model-xyz"
+  allowedModels = @("taskctl-probe/nonexistent-model-xyz")
+  modelRounds = 4
+  modelCooldownMs = 1
+}
+Write-SimpleTask (Join-Path $p3.Tasks "001-a.md") "001-a"
+$p3First = Invoke-TaskctlAt $p3.Root "p3-run-1" "run --batch 001-a --config taskctl.json"
+$p3Rounds1 = Read-WaitRounds $p3.Tasks "001-a"
+Start-Sleep -Milliseconds 50
+$p3Second = Invoke-TaskctlAt $p3.Root "p3-run-2" "run --batch 001-a --config taskctl.json"
+$p3Rounds2 = Read-WaitRounds $p3.Tasks "001-a"
+Add-Check "P3 round count accumulates across two runs" ($p3Rounds1 -ge 1 -and $p3Rounds2 -gt $p3Rounds1) "run1 exit $($p3First.Code) rounds=$p3Rounds1; run2 exit $($p3Second.Code) rounds=$p3Rounds2"
+
+# A deferral-only scheduler pass must not be the one that spends the pass budget (design §18 P9).
+# retryLimit/maxReviewRounds must be positive; the budget is still far above one deferred run.
+$p9 = New-CheckProject "check-p9" @{
+  model = "taskctl-probe/nonexistent-model-xyz"
+  allowedModels = @("taskctl-probe/nonexistent-model-xyz")
+  modelRounds = 2
+  modelCooldownMs = 1
+  retryLimit = 1
+}
+Write-SimpleTask (Join-Path $p9.Tasks "001-a.md") "001-a"
+$p9Run = Invoke-TaskctlAt $p9.Root "p9-deferred-run" "run --config taskctl.json"
+$p9Text = ($p9Run.Out + "`n" + $p9Run.Err).Trim()
+# Non-batch `run` returns 0 when the scheduler finishes with only deferred work;
+# exit 4 is the `--batch` path (P10). The live signal is: a deferral happened
+# and the pass-budget stop line did not.
+$p9Ok = $p9Text.Contains("model-deferred") -and -not $p9Text.Contains("stopped at the pass budget") -and $p9Run.Code -eq 0
+Add-Check "P9 deferral-only run does not exhaust the pass budget" $p9Ok "exit $($p9Run.Code); $p9Text"
 
 $offlineFailed = @($checks | Where-Object { $_.Result -eq "FAIL" }).Count
 if (-not $Live) {

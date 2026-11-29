@@ -21,29 +21,29 @@
 | 项 | 行为（设计 §18） | 离线回归 | 今天的 Live 证据 | 缺口与最便宜的补法 |
 |---|---|---|---|---|
 | **P2** | `run` 在活着的 `watch` 锁旁拒绝启动，并说出持有者 | `tests/outage.test.ts`（live/stale watch lock） | ✅ `live-phase2.ps1` 离线段（exit 1 + `live watch` + lock `worker`） | |
-| **P3** | 轮次锚定在持久记录上，重启接着数 | `tests/model-rounds.test.ts:211`、`:345` | ❌ | 🆓 若服务把不存在的模型 id 判成 provider 失败：用假模型 id 让链全拒 → 记录跨两次 `run` 累计；先做一次一次性探针确认分类 |
+| **P3** | 轮次锚定在持久记录上，重启接着数 | `tests/model-rounds.test.ts:211`、`:345` | ✅ `live-phase2.ps1` 离线段（探针模型两次 `run --batch`，`model-wait.json` rounds 递增） | |
 | **P4** | 回合在别处被接受、但不在本任务链上 → 保持推迟、run 继续 | `tests/model-rounds.test.ts:325` | ❌ | 💸 需要 B 任务在另一个模型上成功；或在 P3 的假模型场景里让第二个任务跑真模型 |
 | **P5** | 有效派发链：被拒条目剔除并显示，绝不派发；精确授权在目录读不到时仍有效 | `tests/budget.test.ts`、`tests/budget-guard.test.ts` | ✅ `smoke.ps1` / `live-phase2.ps1` 离线段 `models` | |
 | **P6** | 链走到哪一步只在 attempt 内存里，不再有 `models.json` | `tests/model-fallback.test.ts:328` 起 | 🟡 `smoke.ps1` `-Live` 末尾断言 | 🆓 |
 | **P7** | 配额拒绝就是拒绝，没有配额分支 | `tests/model-chain.test.ts:151` | ❌ | 💸 需要一次真实的配额拒绝（会耗到额度耗尽），不建议主动制造 |
 | **P8** | 护栏拒绝只有一份记录；watch 从记录时间冷却 | `tests/guard-refusals.test.ts`、`tests/budget-guard.test.ts:645` 起（watch 从记录冷却） | ✅ `live-phase2.ps1` 离线段 | 🆓 未授权模型 `run` 写记录 → 短时 `watch` 无 `claimed` |
-| **P9** | 只派发推迟的一轮不算 pass 进展 | `tests/outage.test.ts:162` | ❌ | 🆓 同 P3 的假模型场景：全程推迟的 `run` 不应因 pass 预算耗尽而退出 |
+| **P9** | 只派发推迟的一轮不算 pass 进展 | `tests/outage.test.ts:162` | ✅ `live-phase2.ps1` 离线段（探针 `run` 写出 `model-deferred`，无 `stopped at the pass budget`，退出 0） | 强证据仍在单测（`maxPasses: 1` 下推迟轮不耗预算）；Live 断言的是真实 adapter 推迟后调度没有走到预算停句 |
 | **P10** | `run --batch` 因推迟停下 → 退出 4 | `tests/outage.test.ts:590` | ✅ `live-phase2.ps1` 离线段（探针模型 `taskctl-probe/nonexistent-model-xyz` 触发 deferral，非预写窗口） | 🆓 预写 `model-wait.json` **不会**得到退出 4（批次校验先退出 1）；真证据要靠执行中写入 deferral |
 | **P11** | 改链清掉旧推迟窗口，立即重派 | `tests/batch.test.ts:126`、`tests/outage.test.ts:215` | ✅ `live-phase2.ps1` 离线段（探针模型 + 旧链 `model-wait`，断言 `claimed`） | |
 | **P12** | `stop --now --task <id>` 只停那一个 attempt | `tests/stop-cli.test.ts:135`、`:157` | ❌ | 💸 需要那个任务真的在跑；可在 `live-stop.ps1` 里把现有 board 级 stop 扩一项 task 级 |
 | **P13** | Windows 订阅 `SIGBREAK`（Ctrl-Break，149） | `tests/stop.test.ts:172`（`processSignalSource`） | ❌ | 🖐 需要控制台里真的按 Ctrl-Break（脚本无法合成），列为手工步骤 |
 | **P14** | 渲染检查可取消，取消要确认进程树 | `tests/render-execution.test.ts`、`tests/lanes.test.ts` | ❌ | 💸 需要 Chrome + 一次真实回合；在 `live-stop.ps1` 里加一项渲染任务 |
 | **P15** | 结论单通道：`rework.md` 只留状态行，理由不再进提示词 | `tests/rework.test.ts` | 🟡 `smoke.ps1` `-Live` 末尾断言判据不泄漏 | 🆓 |
-| **P16** | 没有终端时只有 `complex` 能免签字；来源记 `terminal`/`flag`/`script` | `tests/lane-declared.test.ts`、`tests/cli-add.test.ts` | ✅ `live-phase2.ps1` 离线段（`--quick` 被拒） | 🆓 `classification.json` 记 `script` 尚未断言 |
+| **P16** | 没有终端时只有 `complex` 能免签字；来源记 `terminal`/`flag`/`script` | `tests/lane-declared.test.ts`、`tests/cli-add.test.ts` | ✅ `live-phase2.ps1` 离线段（`--quick` 被拒且无 `classification.json`；`askLane` 注入记 `source=script`） | `--quick` 拒写路径不落盘；`script` 只在注入 seam 上可观测 |
 | **P17** | `taskctl lanes` 已移除，例子只写日志 | `tests/lane-examples.test.ts:147`（`unknown command "lanes"`） | ✅ `live-phase2.ps1` 离线段 | 
 | **P18** | split 子任务继承父车道，每个子任务记一条例子 | `tests/split-plan.test.ts`、`tests/split-flow.test.ts` | ❌ | 💸 需要 planner 会话（真模型）；或在 P16 的假模型场景下让 planner 失败并断言拒绝原因 |
 | **P19** | 不在本轮 | — | — | 未建；不在本表范围 |
 
 ## 结论
 
-- **仍缺真实后端证据**：P3、P4、P7、P9、P12、P13、P14、P18（及 P6/P15 需 `-Live` smoke 成功跑）。
-- **脚本已补（离线段 / smoke `-Live`）**：P2、P5、P8、P10、P11、P16、P17；P6/P15 在 `smoke.ps1 -Live`。
-- **必须花额度**：P4、P7、P12、P14、P18；P3/P9/P11 只有在「假模型 id 被判定为 provider 失败」成立时才是零花费——先做一次一次性探针再决定。
+- **仍缺真实后端证据**：P4、P7、P12、P13、P14、P18（及 P6/P15 需 `-Live` smoke 成功跑）。
+- **脚本已补（离线段 / smoke `-Live`）**：P2、P3、P5、P8、P9、P10、P11、P16、P17；P6/P15 在 `smoke.ps1 -Live`。
+- **必须花额度**：P4、P7、P12、P14、P18。P3/P9/P11 已用探针模型在离线段覆盖。
 - **只能手工**：P13（真实 Ctrl-Break）。
 
 ## 建议的脚本改动（按性价比）
@@ -51,6 +51,6 @@
 1. ~~`smoke.ps1` 末尾 P6/P15~~ **已落地**（2026-11-29，仅在 `-Live` 成功跑后断言）。
 2. ~~`live-phase2.ps1` 零派发段~~ **已落地**（2026-11-29）：不加 `-Live` 即跑；P10 用探针模型 deferral，不用预写窗口。
 3. `live-stop.ps1` 增加一处 task 级 stop（P12）与一处渲染任务的取消（P14）；P13 写成手工步骤清单。
-4. 一次性探针：`taskctl-probe/nonexistent-model-xyz` 已用于 P10；同一类假模型可扩到 P3/P9 跨 `run` 计数。
+4. ~~一次性探针扩到 P3/P9~~ **已落地**（2026-11-29）：P3 跨两次 `run` 累加 rounds；P9 全程推迟的 `run` 不以 pass 预算退出。
 
 第 2 组（含 P10/P11 探针）会真的调用 CLI、真的读看板，探针会碰到真实 adapter，但**不派发成功回合**；第 3 组（`live-stop.ps1 -Live`）会花额度。
