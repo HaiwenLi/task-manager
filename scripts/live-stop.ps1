@@ -2,15 +2,25 @@
 # 操作员的中断确实切断了进行中的回合与验收命令，并把任务原样还回看板。
 #
 #   .\scripts\live-stop.ps1            # 只准备环境、校验注册，并在真实进程上走一遍 stop --now 与 watch 的拒绝；不调模型
-#   .\scripts\live-stop.ps1 -Live      # 17 项断言；通过时打印 LIVE STOP PASS（约 4 个 worker 回合）
+#   .\scripts\live-stop.ps1 -Live      # 28 项断言；通过时打印 LIVE STOP PASS（约 6 个 worker 回合）
 #
-# 退出码：0 全部断言通过；1 有断言失败；2 环境不满足（找不到 opencode、node 或 tsx）。
+# 退出码：0 全部断言通过；1 有断言失败；2 环境不满足（找不到 opencode、node、tsx 或浏览器）。
+#
+# 段划分：
+#   行 0–16     看板级 stop --now：切断回合（a）、切断验收门（b）、--resume 重跑。
+#   行 12a–12f  task 级 stop（设计 §18 P12）：`stop --now --task b` 只停 b 的 attempt，
+#               看板不停（watch 活着、板上没有停止请求、task 级请求被清掉），优雅停收尾。
+#   行 17–21    渲染检查的取消（设计 §18 P14）：r.html 引用一个接受连接但永不响应的本地
+#               HTTP 服务器，window 的 load 永不触发；stop --now 切断渲染检查后确认
+#               浏览器进程树一个不剩，且 render.json / 截图证据一个都没写。
 #
 # 收尾（finally）：仍在跑的 watch 会被先优雅地停掉（stop）；60 秒内没退出，再发一次 stop --now。
 # 两次都可能在被保留下来的临时项目里留下请求文件——`.taskctl\stop.requested`（优雅停）
 # 与 `.taskctl\stop-now.requested`（升级到 --now 时）——两者都由 `watch --resume` 清掉。
-# 随后脚本会结束整台机器上命令行带本项目两个工作进程标记
-# （`setTimeout(()=>{},30000)` 与 `gate.go`）的每一个 node.exe，所以在共用机器上跑之前要知道这一点。
+# 随后脚本会结束：挂起服务器；整台机器上命令行带本项目两个工作进程标记
+# （`setTimeout(()=>{},30000)` 与 `gate.go`）的每一个 node.exe；以及命令行带
+# `taskctl-render-` 标记的浏览器进程（那是渲染检查的临时 profile，不会碰正常浏览器）。
+# 所以在共用机器上跑之前要知道这一点。
 param(
   [switch]$Live,
   [string]$OpencodeExe = "",
@@ -212,6 +222,22 @@ if (-not $Live) {
   exit 0
 }
 
+# P14 的渲染段要一个真浏览器（src/render.ts 的 findBrowser：TASKCTL_CHROME、
+# 两个 Chrome 标准路径、一个 Edge 标准路径）。找不到就在花任何额度之前退出。
+$browserCandidates = @()
+if ($env:TASKCTL_CHROME) { $browserCandidates += $env:TASKCTL_CHROME }
+$browserCandidates += @(
+  "C:\Program Files\Google\Chrome\Application\chrome.exe",
+  "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+  "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+)
+$browser = @($browserCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1)
+if ($browser.Count -eq 0) {
+  [Console]::Error.WriteLine("找不到 Chrome/Edge（渲染检查段需要浏览器）。设 TASKCTL_CHROME 指向浏览器可执行文件。")
+  exit 2
+}
+$browserName = Split-Path -Leaf $browser[0]
+
 $checks = New-Object System.Collections.Generic.List[object]
 function Add-Check([string]$Name, [bool]$Ok, [string]$Detail) {
   $checks.Add([pscustomobject]@{ Check = $Name; Result = $(if ($Ok) { "PASS" } else { "FAIL" }); Detail = $Detail })
@@ -263,6 +289,7 @@ function Wait-ForWatch($Watch, [int]$TimeoutMs) {
 
 $watches = New-Object System.Collections.Generic.List[object]
 $currentWatch = $null
+$hangServer = $null
 $aborted = ""
 try {
   # --- 行 0：护栏放行排练用的模型（只读目录，不启动会话） ---
@@ -381,7 +408,8 @@ try {
   Add-Check "row 12: a is done on a fresh session after --resume" ($doneA -and $sessionA2.Length -gt 0 -and $sessionA2 -ne $cutSession) "a done: $doneA；session $sessionA2；cut session $cutSession；最后看板：$($resumeState.detail)"
   if (-not $doneA) { throw "watch --resume 之后 $workBoundSeconds 秒内 a 没有完成（最后看板见行 12）。" }
 
-  # --- 行 13：b 的验收命令在跑时 stop --now ---
+  # --- 行 12a–12f：stop --now --task 只停 b 一个 attempt，看板继续跑（设计 §18 P12） ---
+  # watch-resume 还活着：a 完成之后它接着领取 b。等 b 的验收门跑起来，再发 task 级 stop。
   $gateState = @{ detail = "" }
   $inGate = Wait-Until $workBoundSeconds {
     $attemptB = Read-Json (Join-Path $tasks "b\attempt.json")
@@ -389,12 +417,68 @@ try {
     return ($null -ne $attemptB -and [string]$attemptB.operation -eq "acceptance" -and [string]$attemptB.phase -eq "active")
   } 1000
   if (-not $inGate) {
-    Add-Check "row 13: stop --now cuts the acceptance command and watch exits 0" $false "等了 $workBoundSeconds 秒，b 的验收命令没有在跑（$($gateState.detail)）"
+    Add-Check "row 12a: stop --now --task b exits 0 while b's acceptance runs" $false "等了 $workBoundSeconds 秒，b 的验收命令没有在跑（$($gateState.detail)）"
+    throw "等了 $workBoundSeconds 秒，b 的验收命令仍未进入执行；无法验证 task 级 stop。"
+  }
+  $stopTaskB = Invoke-Taskctl "stop-now-task-b" "stop --tasks-dir tasks --now --task b" 60000
+  Add-Check "row 12a: stop --now --task b exits 0 while b's acceptance runs" (($stopTaskB.Code -eq 0) -and ([bool]($stopTaskB.Out -match "stop requested now for b"))) "$($gateState.detail)；stop exit $($stopTaskB.Code)；stdout: $($stopTaskB.Out.Trim())"
+
+  # --- 行 12b：b 的 attempt 结算为"被操作员停止"（watch 还活着，要等它自己结算） ---
+  $settleState = @{ detail = "" }
+  $settledB = Wait-Until 120 {
+    $attemptB2 = Read-Json (Join-Path $tasks "b\attempt.json")
+    if ($null -ne $attemptB2) { $settleState.detail = "phase=$($attemptB2.phase) operation=$($attemptB2.operation) reason=$($attemptB2.reason)" }
+    return ($null -ne $attemptB2 -and [string]$attemptB2.phase -eq "settled" -and [string]$attemptB2.reason -eq "stopped by operator")
+  } 1000
+  Add-Check "row 12b: b's attempt settled as stopped by operator" $settledB $settleState.detail
+  if (-not $settledB) { throw "task 级 stop 之后 120 秒内 b 的 attempt 没有结算（$($settleState.detail)）。" }
+
+  # --- 行 12c：b 原样回到 open，验收证据一个也没写 ---
+  $statusB1 = Invoke-Taskctl "status-after-task-stop" "status --tasks-dir tasks" 30000
+  $bOpen1 = [bool](([string]$statusB1.Out) -match "(?m)^\s*b\s+open\s+0(\s|$)")
+  $acceptanceFileB1 = Join-Path $tasks "b\acceptance.json"
+  $failuresFileB1 = Join-Path $tasks "b\acceptance-failures.json"
+  Add-Check "row 12c: b is open with retries 0 and no acceptance evidence" ($bOpen1 -and (-not (Test-Path $acceptanceFileB1)) -and (-not (Test-Path $failuresFileB1))) "acceptance.json: $(Test-Path $acceptanceFileB1)；acceptance-failures.json: $(Test-Path $failuresFileB1)；$($statusB1.Out.Trim())"
+
+  # --- 行 12d：看板继续跑：watch 活着，板上没有停止请求，task 级请求已被清掉 ---
+  Start-Sleep -Seconds 5
+  $taskStopFile = Join-Path $root ".taskctl\stop-now.b.requested"
+  $boardQuiet = (-not (Test-Path $stopFile)) -and (-not (Test-Path $nowFile))
+  $watchAlive = -not $currentWatch.Process.HasExited
+  Add-Check "row 12d: the board keeps running (watch alive, no board request, per-task request cleared)" ($watchAlive -and $boardQuiet -and (-not (Test-Path $taskStopFile))) "watch alive: $watchAlive；stop.requested: $(Test-Path $stopFile)；stop-now.requested: $(Test-Path $nowFile)；stop-now.b.requested: $(Test-Path $taskStopFile)"
+
+  # --- 行 12e：被切断的验收命令没有留下进程 ---
+  $gateTail1 = @{ detail = "" }
+  $noGate1 = Wait-Until 20 {
+    $found = @(Find-Processes "node.exe" "gate.go")
+    $gateTail1.detail = "命令行含 gate.go 的 node.exe：$($found.Count) 个"
+    return $found.Count -eq 0
+  } 1000
+  Add-Check "row 12e: no process of the cut acceptance command is left" $noGate1 $gateTail1.detail
+
+  # --- 行 12f：优雅停让看板收尾（b 在这个 watch 的生命里不再被派发，看板无事可做） ---
+  $drain = Invoke-Taskctl "stop-graceful" "stop --tasks-dir tasks" 60000
+  $watchExitDrain = Wait-ForWatch $currentWatch 120000
+  Add-Check "row 12f: a graceful stop drains the board after the task-level interrupt" (($drain.Code -eq 0) -and ($watchExitDrain -eq 0)) "stop exit $($drain.Code)；watch exit $watchExitDrain"
+  if ($null -eq $watchExitDrain) { throw "优雅停之后 120 秒内 watch 没有退出。" }
+  $currentWatch = $null
+
+  # --- 行 13：b 的验收命令在跑时 stop --now（看板级；新的 watch --resume 重跑 b 的回合） ---
+  $currentWatch = Start-Watch "watch-b2" "--resume"
+  $watches.Add($currentWatch)
+  $gateState2 = @{ detail = "" }
+  $inGate2 = Wait-Until $workBoundSeconds {
+    $attemptB = Read-Json (Join-Path $tasks "b\attempt.json")
+    $gateState2.detail = $(if ($null -eq $attemptB) { "b 还没有 attempt.json" } else { "phase=$($attemptB.phase) operation=$($attemptB.operation)" })
+    return ($null -ne $attemptB -and [string]$attemptB.operation -eq "acceptance" -and [string]$attemptB.phase -eq "active")
+  } 1000
+  if (-not $inGate2) {
+    Add-Check "row 13: stop --now cuts the acceptance command and watch exits 0" $false "等了 $workBoundSeconds 秒，b 的验收命令没有在跑（$($gateState2.detail)）"
     throw "等了 $workBoundSeconds 秒，b 的验收命令仍未进入执行；无法验证切断验收命令。"
   }
   $stopB = Invoke-Taskctl "stop-now-b" "stop --tasks-dir tasks --now" 60000
   $watchExitB = Wait-ForWatch $currentWatch 240000
-  Add-Check "row 13: stop --now cuts the acceptance command and watch exits 0" (($stopB.Code -eq 0) -and ($watchExitB -eq 0)) "$($gateState.detail)；stop exit $($stopB.Code)；watch exit $watchExitB"
+  Add-Check "row 13: stop --now cuts the acceptance command and watch exits 0" (($stopB.Code -eq 0) -and ($watchExitB -eq 0)) "$($gateState2.detail)；stop exit $($stopB.Code)；watch exit $watchExitB"
   if ($null -eq $watchExitB) { throw "切断验收命令之后 240 秒内 watch 没有退出。" }
   $currentWatch = $null
 
@@ -426,6 +510,97 @@ try {
     return [bool](([string]$snapshot.Out) -match "(?m)^\s*b\s+done\b")
   } 500
   Add-Check "row 16: b is done once gate.go exists" $doneB $finalState.detail
+
+  # --- 行 17–21：渲染检查可取消，取消要确认进程树（设计 §18 P14） ---
+  # watch-gate 还活着且空闲：把渲染任务 r 放上板，它会自己领取。r.html 引用一个
+  # 接受连接但永不响应的本地 HTTP 服务器，window 的 load 事件永不触发，
+  # 浏览器进程就一直活着等我们停它。渲染检查的超时取 turnTimeoutMs（300 秒），
+  # 所以它有充足的时间挂在那里。
+  $env:HANG_PORT_FILE = Join-Path $root "hang-port.txt"
+  $hangScript = Join-Path $root "hang-server.js"
+  Set-Content -Path $hangScript -Encoding utf8 -Value @'
+const fs = require("fs");
+const server = require("http").createServer((req, res) => { /* 永不响应：让页面加载一直等下去 */ });
+server.timeout = 0;
+server.requestTimeout = 0;
+server.listen(0, "127.0.0.1", function () {
+  fs.writeFileSync(process.env.HANG_PORT_FILE, String(this.address().port));
+});
+'@
+  $hangOut = Join-Path $root "hang-server.out.log"
+  $hangErr = Join-Path $root "hang-server.err.log"
+  $hangServer = Start-Process -FilePath "node" -ArgumentList "`"$hangScript`"" -WorkingDirectory $root -NoNewWindow -PassThru -RedirectStandardOutput $hangOut -RedirectStandardError $hangErr
+  $hangReady = Wait-Until 15 { Test-Path -PathType Leaf $env:HANG_PORT_FILE } 200
+  if (-not $hangReady) {
+    Add-Check "row 17: r's render check is running (browser with a taskctl profile)" $false "挂起服务器 15 秒内没有写出端口文件（stderr：$(Read-TextFile $hangErr)）"
+    throw "挂起服务器没有起来；无法验证渲染检查的取消。"
+  }
+  $hangPort = (Read-TextFile $env:HANG_PORT_FILE).Trim()
+  $rHtml = @"
+<!doctype html>
+<html><head><meta charset="utf-8"><title>r</title></head>
+<body><p>render cancel rehearsal</p><img src="http://127.0.0.1:$hangPort/hang.png" alt="hang"></body></html>
+"@
+  Set-Content -Path (Join-Path $workdir "r.html") -Encoding utf8 -Value $rHtml
+  $rLines = @(
+    "---",
+    "schema: taskctl/v1",
+    "title: create r.txt",
+    "status: open",
+    "verify: render",
+    "render_targets:",
+    "  - r.html",
+    "criteria:",
+    "  - C1 r.txt exists and its trimmed content is r",
+    "complexity: simple",
+    "sessions: []",
+    "retries: 0",
+    "review_rounds: 0",
+    "---",
+    '在工作目录创建 r.txt，文件里只有一行：r。完成后运行 taskctl done --task r。不要创建或改动其它文件（尤其不要动 r.html）。'
+  )
+  Set-Content -Path (Join-Path $tasks "r.md") -Value $rLines -Encoding utf8
+
+  # --- 行 17：r 的渲染检查在跑（出现一个带 taskctl 临时 profile 的浏览器进程） ---
+  $renderState = @{ detail = "" }
+  $rendering = Wait-Until $workBoundSeconds {
+    $found = @(Find-Processes $browserName "taskctl-render-")
+    $renderState.detail = "命令行含 taskctl-render- 的 ${browserName}：$($found.Count) 个"
+    return $found.Count -gt 0
+  } 1000
+  Add-Check "row 17: r's render check is running (browser with a taskctl profile)" $rendering $renderState.detail
+  if (-not $rendering) { throw "等了 $workBoundSeconds 秒，渲染检查的浏览器进程没有出现（$($renderState.detail)）；无法验证渲染检查的取消。" }
+
+  # --- 行 18：渲染检查在跑时 stop --now，watch 干净退出 ---
+  $stopR = Invoke-Taskctl "stop-now-render" "stop --tasks-dir tasks --now" 60000
+  $watchExitR = Wait-ForWatch $currentWatch 240000
+  Add-Check "row 18: stop --now cuts the render check and watch exits 0" (($stopR.Code -eq 0) -and ($watchExitR -eq 0)) "$($renderState.detail)；stop exit $($stopR.Code)；watch exit $watchExitR"
+  if ($null -eq $watchExitR) { throw "切断渲染检查之后 240 秒内 watch 没有退出。" }
+  $currentWatch = $null
+
+  # --- 行 19：r 原样回到 open，attempt 结算为"被操作员停止"，日志记 stopped ---
+  $statusR = Invoke-Taskctl "status-after-render" "status --tasks-dir tasks" 30000
+  $rOpen = [bool](([string]$statusR.Out) -match "(?m)^\s*r\s+open\s+0(\s|$)")
+  $attemptR = Read-Json (Join-Path $tasks "r\attempt.json")
+  $settledR = ($null -ne $attemptR) -and ([string]$attemptR.phase -eq "settled") -and ([string]$attemptR.reason -eq "stopped by operator")
+  $journalR = Read-TextFile (Join-Path $tasks "r\journal.md")
+  $journalStopped = [bool]($journalR -match "worker  stopped")
+  Add-Check "row 19: r is open with retries 0, its attempt settled as stopped by operator" ($rOpen -and $settledR -and $journalStopped) "open(retries 0): $rOpen；phase=$($attemptR.phase) reason=$($attemptR.reason)；journal stopped: $journalStopped；$($statusR.Out.Trim())"
+
+  # --- 行 20：被取消的检查不判任何东西：没有 render.json，也没有任何截图证据 ---
+  $renderJson = Join-Path $tasks "r\render.json"
+  $evidenceDir = Join-Path $tasks "r\evidence"
+  $screenshots = @(Get-ChildItem -Path $evidenceDir -Filter *.png -File -ErrorAction SilentlyContinue)
+  Add-Check "row 20: no render verdict or screenshot evidence was written" ((-not (Test-Path $renderJson)) -and ($screenshots.Count -eq 0)) "render.json: $(Test-Path $renderJson)；evidence png: $($screenshots.Count) 个"
+
+  # --- 行 21：被取消的渲染检查没有留下浏览器进程（取消经进程树确认） ---
+  $browserTail = @{ detail = "" }
+  $noBrowser = Wait-Until 20 {
+    $found = @(Find-Processes $browserName "taskctl-render-")
+    $browserTail.detail = "命令行含 taskctl-render- 的 ${browserName}：$($found.Count) 个"
+    return $found.Count -eq 0
+  } 1000
+  Add-Check "row 21: no browser process of the cut render check is left" $noBrowser $browserTail.detail
 } catch {
   $aborted = $_.Exception.Message
 } finally {
@@ -442,6 +617,11 @@ try {
       Stop-Process -Id $found.ProcessId -Force -ErrorAction SilentlyContinue
     }
   }
+  # 挂起服务器是我们起的；带 taskctl 临时 profile 的浏览器是渲染检查起的。都不许留下。
+  if ($null -ne $hangServer -and -not $hangServer.HasExited) { Stop-ProcessTree $hangServer.Id }
+  foreach ($found in @(Find-Processes $browserName "taskctl-render-")) {
+    Stop-Process -Id $found.ProcessId -Force -ErrorAction SilentlyContinue
+  }
 }
 
 Write-Host ""
@@ -454,11 +634,11 @@ foreach ($watch in $watches) {
 }
 
 $failed = @($checks | Where-Object { $_.Result -eq "FAIL" }).Count
-if ($failed -eq 0 -and $aborted.Length -eq 0 -and $checks.Count -eq 17) {
+if ($failed -eq 0 -and $aborted.Length -eq 0 -and $checks.Count -eq 28) {
   Write-Host "LIVE STOP PASS ($($checks.Count) checks)"
   exit 0
 }
 Write-Host "LIVE STOP FAIL：$failed 项断言失败"
 if ($aborted.Length -gt 0) { Write-Host "  排练中途停下：$aborted" }
-if ($checks.Count -ne 17) { Write-Host "  只跑了 $($checks.Count) 项断言（应为 17 项）" }
+if ($checks.Count -ne 28) { Write-Host "  只跑了 $($checks.Count) 项断言（应为 28 项）" }
 exit 1
