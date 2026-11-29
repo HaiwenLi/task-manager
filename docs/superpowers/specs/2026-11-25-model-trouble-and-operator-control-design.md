@@ -370,8 +370,12 @@ answer is the output of `taskctl status --stuck`.
   stop` keeps its meaning — no new claim, the current attempt settles, and the owner restarts the
   queue with `watch --resume`. With `parallel` above one, `stop --now` cancels every attempt in
   flight, not only the task whose model the owner distrusts; a worker turn can run to a 30-minute
-  budget. *(A task-scoped `stop --now --task <id>` is the scope the motivation in §1 implies and is
-  not built — §18, P12.)*
+  budget. *Call.* `stop --now --task <id>` is the task-scoped control the motivation in §1 implies:
+  it writes `.taskctl/stop-now.<id>.requested`, the attempt of that task is cancelled and confirmed
+  exactly as a board stop's, and the run or watch keeps serving the rest of the board. The request
+  is cleared once it has ended an attempt; with nothing running it writes nothing and says so. A task
+  stopped this way is not offered again in that controller process. `--task` without `--now` is a
+  usage error (`src/stop.ts`, `src/cli.ts`).
 - *New.* `taskctl stop --now` also interrupts: the turn's process tree is cancelled. A cancellation
   the backend confirms ends the attempt as stopped by the owner: the task returns to `open`, no
   retry is spent, the journal records the stop, and `run` or `watch` exits. If the kill cannot be
@@ -540,7 +544,8 @@ One per item of §14:
 - part 2: a confirmed cancel settles the attempt as stopped and leaves the task runnable; an
   unconfirmed one is `uncertain`; every operation outside the stop contract is bounded; the render
   check is cancelled and confirmed like a gate; on Windows a Ctrl-Break (SIGBREAK) is the same stop
-  and exits 149.
+  and exits 149; `stop --now --task <id>` ends that task's attempt and leaves the run serving the
+  rest of the board, and the task is not offered again in that process.
 - part 3: a rework turn is pointed at `rework.md` and the document carries the verdict; a carried
   document keeps its time; a lifecycle verdict writes no document.
 - part 4: a lane without a terminal cannot be `quick` or `simple`, and the recorded source is `flag`,
@@ -720,19 +725,19 @@ hold, and what the review removed was claims it could not carry.
 | P8 | The guard-refusal fact has one store: `.taskctl/guard-refusals.json`, not that record and the watch queue's memory. | §6 |
 | P9 | A pass whose every dispatch was a deferral does not count toward the scheduler's pass budget. | §6 |
 | P11 | Editing the chain clears the deferral windows of the tasks whose chain changed. | §7 |
-| P12 | `stop --now --task <id>`: the motivation is per-task, the control is board-wide. | §9 |
 | P15 | One channel to the worker: the rework note keeps its status line and stops carrying the verdict beside `rework.md`. | §11 |
 | P19 | The cooldown/lease redesign the TRIZ lens asked for: per-(task, stage, model) refusal history, and a board-level epoch-fenced probe lease so one task's refusal cannot suppress an independent task's probe. Not in this round; the scoped evidence rule above removes the false verdict it was aimed at. | §4.2, §6 |
 
 **Landed since the review.** The P16–P18 lane work, the model-trouble items above, and the Windows
 interrupt, on 2026-11-29: P4 (an acceptance anywhere is read before an outage), P2 (`run` refuses
 beside a live watch lock), P3 (the round count is anchored to the persisted record), P10 (a deferred
-batch exits 4, not 0), P13 (SIGBREAK is subscribed on Windows; window close and `taskkill` stay on
-the lock-TTL reconcile path), P14 (the render check is a cancellable, confirmed execution like a
-gate), P16 (a lane flag without a terminal may only be `complex`, and the record carries the true
-source), P17 (`taskctl lanes` is gone; the example log is the only store), and P18 (a split child
-inherits the parent's lane and the split path records an example). The markers in §4.2, §6, §9 and
-§12 are removed, and §13 carries the regressions.
+batch exits 4, not 0), P12 (`stop --now --task <id>` stops one attempt and leaves the board running),
+P13 (SIGBREAK is subscribed on Windows; window close and `taskkill` stay on the lock-TTL reconcile
+path), P14 (the render check is a cancellable, confirmed execution like a gate), P16 (a lane flag
+without a terminal may only be `complex`, and the record carries the true source), P17 (`taskctl
+lanes` is gone; the example log is the only store), and P18 (a split child inherits the parent's lane
+and the split path records an example). The markers in §4.2, §6, §9 and §12 are removed, and §13
+carries the regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

@@ -33,7 +33,7 @@ import { startRender, describeFailures, RenderUnavailableError, type RenderCheck
 import { readExecutionState, recordEscalation, recordWorkerSession, type ExecutionState, type WorkerSessionFact } from "./execution-state.js";
 import { clearModelCooldown, modelCooldown, nextModelCooldown, noteModelRefusal } from "./model-cooldown.js";
 import { clearGuardRefusal, recordGuardRefusal } from "./guard-refusals.js";
-import type { StopNow } from "./stop.js";
+import { clearTaskStop, type StopNow, type TaskStopNow } from "./stop.js";
 import {
   DEFAULT_MODEL_KEY, addRefusal, chainKeys, clearModelWait, coolingRefusals, formatDuration, mergeRefusals, modelCooldownMsOf, modelKey, modelRoundsOf,
   modelWaitHolds, processRun, readModelWait, refusalReason, servedAnywhere, servedSince, writeModelWait, modelWaitHold,
@@ -251,6 +251,8 @@ class OperatorStoppedError extends Error {
 class UnconfirmedStopError extends UncertainExecutionError {}
 /** Sentinel the stop race resolves with; carries nothing. */
 class StopObserved {}
+/** Sentinel the per-task stop race resolves with: this attempt ends, the board keeps running. */
+class TaskStopObserved {}
 
 type Run = {
   cfg: WorkerConfig; deps: WorkerDeps; task: Task; owner: string;
@@ -288,6 +290,10 @@ type Run = {
   rework: ReworkFeedback | null;
   /** The worker's own `ESCALATE:` reason in this attempt, if it gave one. */
   workerEscalation?: string;
+  /** This attempt's `stop --now --task <id>` watcher, while the attempt runs. */
+  taskStop?: TaskStopNow;
+  /** The command that ended this attempt was a per-task stop, not the board's. */
+  taskStopped?: boolean;
 };
 const emit = (r: Run, type: WorkerEventType, detail?: string) => r.deps.onEvent?.({ type, taskId: r.task.id, detail });
 const owned = <T>(r: Run, fn: () => Promise<T>) => withOwnership(r.cfg.tasksDir, r.task.id, r.owner, fn);
@@ -472,6 +478,7 @@ export async function runTask(
     record: { attemptId: owner, backend: cfg.agent, workspace: cfg.workdir, startedAt: now, updatedAt: now, phase: "active", operation: "preparing", turnTimeoutMs: cfg.turnTimeoutMs ?? TURN_TIMEOUT_MS_DEFAULT } };
   let reservation: WorkspaceReservation | null = null;
   let releaseStop: (() => void) | undefined;
+  let releaseTaskStop: (() => void) | undefined;
   let reviewPending: ReviewPendingRecord | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let renewal: Promise<void> | undefined;
@@ -595,6 +602,13 @@ export async function runTask(
     });
     // While the attempt runs, this controller watches the board for an interrupt.
     releaseStop = deps.stop?.hold();
+    // And this board watches for `stop --now --task <id>`, which ends this
+    // attempt alone (design §9): a request older than the attempt is its
+    // baseline and counts for nothing.
+    if (deps.stop?.task !== undefined) {
+      r.taskStop = await deps.stop.task(task.id);
+      releaseTaskStop = r.taskStop.hold();
+    }
     tick(); emit(r, "running");
     const outcome = r.reviewOnly ? await resumeReviewOnly(r, reviewPending!) : await loop(r);
     // The document is owed exactly while a rework is owed: a pass clears it,
@@ -645,6 +659,8 @@ export async function runTask(
     }
   } finally {
     releaseStop?.();
+    releaseTaskStop?.();
+    await r.taskStop?.close();
     stopping = true; if (timer) clearTimeout(timer); await renewal;
     if (reservation && r.record.phase === "settled") await reservation.release();
     // An uncertain reservation/record survives even though the task lock is released.
@@ -707,9 +723,11 @@ async function stopAttempt(r: Run, label: string, inFlight: boolean): Promise<"s
     // judged.
     await appendJournal(r.cfg.tasksDir, r.task.id, {
       stage: "worker", event: "stopped",
-      detail: `operator stop ${inFlight ? "during" : "after"} ${label}; ${inFlight ? "cancellation confirmed; " : "nothing was interrupted; "}task returned to ${back}; no interrupted step was judged`,
+      detail: `${r.taskStopped === true ? "task stop" : "operator stop"} ${inFlight ? "during" : "after"} ${label}; ${inFlight ? "cancellation confirmed; " : "nothing was interrupted; "}task returned to ${back}; no interrupted step was judged`,
     }).catch(() => {});
   });
+  // The request has been acted on: the next attempt of this task starts clean.
+  if (r.taskStopped === true) await clearTaskStop(r.cfg.tasksDir, r.task.id).catch(() => {});
   emit(r, "stopped", `${label}; ${inFlight ? "cancellation confirmed" : "nothing was interrupted"}; task returned to ${back}; no interrupted step was judged`);
   return "stopped";
 }
@@ -717,6 +735,10 @@ async function stopAttempt(r: Run, label: string, inFlight: boolean): Promise<"s
 /** Nothing new is dispatched once a stop was observed: the next step settles the attempt instead. */
 function assertNotStopped(r: Run): void {
   if (r.deps.stop?.isRequested()) throw new OperatorStoppedError(r.record.operation, false);
+  if (r.taskStop?.isRequested() === true) {
+    r.taskStopped = true;
+    throw new OperatorStoppedError(r.record.operation, false);
+  }
 }
 async function fail(r: Run): Promise<boolean> {
   return owned(r, async () => {
@@ -849,6 +871,10 @@ async function controlled<T>(
     const stopRace = execution!.interruptible === false || r.deps.stop === undefined
       ? new Promise<never>(() => {})
       : r.deps.stop.observed.then(() => new StopObserved());
+    // A per-task stop ends this attempt and leaves the board running.
+    const taskStopRace = execution!.interruptible === false || r.taskStop === undefined
+      ? new Promise<never>(() => {})
+      : r.taskStop.observed.then(() => new TaskStopObserved());
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new WorkerTimeoutError(`${label} timed out after ${ms}ms`)), ms);
     });
@@ -865,8 +891,9 @@ async function controlled<T>(
       },
       (error) => { throw error; },
     );
-    const value = await Promise.race([tracked, timeout, lost, stopRace]);
-    if (value instanceof StopObserved) {
+    const value = await Promise.race([tracked, timeout, lost, stopRace, taskStopRace]);
+    if (value instanceof StopObserved || value instanceof TaskStopObserved) {
+      if (value instanceof TaskStopObserved) r.taskStopped = true;
       // It ended by itself in the same tick: nothing is running and nothing has to be cancelled.
       if (execution!.inspect().state === "exited") throw new OperatorStoppedError(label, false);
       const sessionId = execution!.inspect().sessionId;

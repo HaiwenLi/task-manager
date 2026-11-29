@@ -157,6 +157,9 @@ export async function runScheduler(
     modelWaitHolds({ tasksDir: cfg.tasksDir, run: cfg.run ?? processRun(), modelRounds: modelRoundsOf(cfg) }, ids, now());
   const result: SchedulerResult = { done: [], blocked: [], pending: [] };
   const refused = new Set<string>();
+  // Tasks a per-task stop ended here: the operator stopped them, so this run
+  // does not offer them again (design §9). A board-wide stop ends the run.
+  const stoppedHere = new Set<string>();
   let stopped: string[] | undefined;
   let ran = 0;
   let outage: { taskId: string } | undefined;
@@ -169,7 +172,7 @@ export async function runScheduler(
     await pruneGuardRefusals(cfg.tasksDir, snapshot);
 
     const doneIds = new Set(snapshot.filter((task) => task.status === "done").map((task) => task.id));
-    const eligible = ready(snapshot, doneIds).filter((task) => !refused.has(task.id));
+    const eligible = ready(snapshot, doneIds).filter((task) => !refused.has(task.id) && !stoppedHere.has(task.id));
     const holds = await holdsOf(eligible.map((task) => task.id));
     const pending = new Map(eligible.filter((task) => !holds.has(task.id)).map((task) => [task.id, task]));
     const busy = new Set<string>();
@@ -201,7 +204,7 @@ export async function runScheduler(
             if (outcome === "done" && !result.done.includes(id)) result.done.push(id);
             if (outcome === "blocked" && !result.blocked.includes(id)) result.blocked.push(id);
             if (outcome === "refused") refused.add(id);
-            if (outcome === "stopped") (stopped ??= []).push(id);
+            if (outcome === "stopped") { (stopped ??= []).push(id); stoppedHere.add(id); }
             if (outcome === "open") {
               deferred.push(id);
               // A task that ran out of rounds ends the offering: what is in

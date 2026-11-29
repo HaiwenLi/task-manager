@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { renameWithRetry } from "./replace.js";
 import { controlDir } from "./watch-lock.js";
@@ -17,6 +17,32 @@ export const stopNowRequestPath = (tasksDir: string): string => join(controlDir(
 
 /** How often a controller holding an attempt looks at the board for an interrupt request. */
 export const STOP_POLL_MS = 250;
+
+/** The per-task interrupt request `stop --now --task <id>` writes; it stops one attempt, not the board. */
+export const taskStopNowPath = (tasksDir: string, id: string): string => join(controlDir(tasksDir), `stop-now.${id}.requested`);
+
+/** Write the interrupt request for one task and nothing else: no graceful request, no board request. */
+export async function requestTaskStop(tasksDir: string, id: string, at: Date = new Date()): Promise<string> {
+  await mkdir(controlDir(tasksDir), { recursive: true });
+  const path = taskStopNowPath(tasksDir, id);
+  await writeFile(path, `${at.toISOString()}\n`, "utf8");
+  return path;
+}
+
+/** Content of the per-task interrupt request, or null when there is none. */
+export async function readTaskStopNow(tasksDir: string, id: string): Promise<string | null> {
+  try {
+    return await readFile(taskStopNowPath(tasksDir, id), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/** Drop a per-task request the controller has acted on, so the next attempt is not haunted by it. */
+export async function clearTaskStop(tasksDir: string, id: string): Promise<void> {
+  await rm(taskStopNowPath(tasksDir, id), { force: true });
+}
 
 /**
  * Write a stop request. `now` writes the graceful request first, then the
@@ -52,6 +78,16 @@ export async function readStopNowRequest(tasksDir: string): Promise<string | nul
   }
 }
 
+/** One attempt's view of `stop --now --task <id>`: a request that arrived during this attempt. */
+export type TaskStopNow = {
+  /** Settles once the request has been observed. Never rejects. */
+  readonly observed: Promise<StopSource>;
+  isRequested(): boolean;
+  /** The attempt is about to run: watch until the returned function is called. */
+  hold(): () => void;
+  close(): Promise<void>;
+};
+
 /** One controller's view of the operator's interrupt. */
 export type StopNow = {
   /** Settles once an interrupt has been observed. Never rejects. */
@@ -62,6 +98,8 @@ export type StopNow = {
   check(): Promise<boolean>;
   /** An attempt is about to run: watch for an interrupt until the returned function is called. */
   hold(): () => void;
+  /** A per-task interrupt source for one attempt; absent on sources that cannot serve one. */
+  task?(taskId: string): Promise<TaskStopNow>;
 };
 
 /** Where SIGINT and SIGTERM come from; tests fire one by hand. */
@@ -131,43 +169,15 @@ export async function createStopNow(
     }
     if (content !== null && content !== baseline) signal("file");
   };
-  let timer: NodeJS.Timeout | undefined;
-  let holders = 0;
-  let closed = false;
-  const tick = (): void => { void look(); };
-  const hold = (): (() => void) => {
-    // A closed controller is over: a poll started after `close()` would never
-    // be cleared again, and nothing would stop it looking at the board.
-    if (closed) return () => {};
-    holders += 1;
-    if (holders === 1 && timer === undefined) {
-      timer = setInterval(tick, options.pollMs ?? STOP_POLL_MS);
-      timer.unref();
-    }
-    let released = false;
-    return () => {
-      // A release acts once: a second call would take the holder count
-      // below zero, and that hold would then start no poll at all.
-      if (released) return;
-      released = true;
-      holders -= 1;
-      if (holders === 0) {
-        clearInterval(timer);
-        timer = undefined;
-      }
-    };
-  };
+  const poll = watchers(() => { void look(); }, options.pollMs ?? STOP_POLL_MS);
+  const hold = poll.hold;
   const unsubscribe = options.signals?.subscribe((sig) => {
     kept.push(Promise.resolve(options.onSignal?.(sig)));
     signal(sig);
   });
   const close = async (): Promise<void> => {
     // Every later `hold()` must be inert: `close()` is the last clear there is.
-    closed = true;
-    if (timer !== undefined) {
-      clearInterval(timer);
-      timer = undefined;
-    }
+    poll.stop();
     unsubscribe?.();
     await Promise.all(kept);
   };
@@ -180,6 +190,86 @@ export async function createStopNow(
       return source !== undefined;
     },
     hold,
+    task: (taskId: string) => createTaskStopNow(tasksDir, taskId, options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
     close,
+  };
+}
+
+/**
+ * The per-task interrupt one attempt holds. A request older than the attempt is
+ * its baseline and counts for nothing: the operator's request is only for work
+ * that is running when it is written.
+ */
+export async function createTaskStopNow(
+  tasksDir: string,
+  taskId: string,
+  options: { pollMs?: number } = {},
+): Promise<TaskStopNow> {
+  const baseline = await readTaskStopNow(tasksDir, taskId).catch(() => null);
+  let source: StopSource | undefined;
+  let settle!: (value: StopSource) => void;
+  const observed = new Promise<StopSource>((resolve) => { settle = resolve; });
+  const signal = (from: StopSource): void => {
+    if (source !== undefined) return;
+    source = from;
+    settle(from);
+  };
+  const look = async (): Promise<void> => {
+    let content: string | null;
+    try {
+      content = await readTaskStopNow(tasksDir, taskId);
+    } catch {
+      content = baseline;
+    }
+    if (content !== null && content !== baseline) signal("file");
+  };
+  const poll = watchers(() => { void look(); }, options.pollMs ?? STOP_POLL_MS);
+  return {
+    observed,
+    isRequested: () => source !== undefined,
+    hold: poll.hold,
+    close: async () => poll.stop(),
+  };
+}
+
+/**
+ * The holder/timer mechanics both watchers share: one interval while at least
+ * one attempt holds it, none once every hold is released or the watcher is
+ * closed. A closed watcher never starts one again.
+ */
+function watchers(tick: () => void, pollMs: number): { hold(): () => void; stop(): void } {
+  let timer: NodeJS.Timeout | undefined;
+  let holders = 0;
+  let closed = false;
+  return {
+    hold(): () => void {
+      // A closed controller is over: a poll started after `close()` would never
+      // be cleared again, and nothing would stop it looking at the board.
+      if (closed) return () => {};
+      holders += 1;
+      if (holders === 1 && timer === undefined) {
+        timer = setInterval(tick, pollMs);
+        timer.unref();
+      }
+      let released = false;
+      return () => {
+        // A release acts once: a second call would take the holder count
+        // below zero, and that hold would then start no poll at all.
+        if (released) return;
+        released = true;
+        holders -= 1;
+        if (holders === 0) {
+          clearInterval(timer);
+          timer = undefined;
+        }
+      };
+    },
+    stop(): void {
+      closed = true;
+      if (timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+    },
   };
 }

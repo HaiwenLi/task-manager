@@ -3,12 +3,16 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  clearTaskStop,
   createStopNow,
   processSignalSource,
   readStopNowRequest,
+  readTaskStopNow,
   requestStop,
+  requestTaskStop,
   stopNowRequestPath,
   stopRequestPath,
+  taskStopNowPath,
 } from "../src/stop.js";
 import { manualSignals } from "./helpers/stop-fixture.js";
 
@@ -185,6 +189,18 @@ it("processSignalSource subscribes SIGINT and SIGTERM everywhere, SIGBREAK on Wi
   expect(count("SIGBREAK")).toBe(before.brk);
   stopUnix();
   expect(count("SIGINT")).toBe(before.int);
+});
+
+it("a per-task stop writes only that task's request, and clearing it removes only that", async () => {
+  const path = await requestTaskStop(tasks, "001-a", new Date("2026-11-29T10:00:00.000Z"));
+  expect(path).toBe(taskStopNowPath(tasks, "001-a"));
+  expect(await readTaskStopNow(tasks, "001-a")).toBe("2026-11-29T10:00:00.000Z\n");
+  expect(await readTaskStopNow(tasks, "002-b")).toBeNull();
+  expect(await readStopNowRequest(tasks)).toBeNull(); // the board is not stopped
+  expect(await readFile(stopRequestPath(tasks), "utf8").catch(() => null)).toBeNull();
+
+  await clearTaskStop(tasks, "001-a");
+  expect(await readTaskStopNow(tasks, "001-a")).toBeNull();
 });
 
 it("readStopNowRequest answers null when nothing was written", async () => {

@@ -1,7 +1,7 @@
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import * as readline from "node:readline/promises";
-import { LOCK_TTL_MS_DEFAULT } from "./claim.js";
+import { LOCK_TTL_MS_DEFAULT, lockLive } from "./claim.js";
 import { latestNote, writeNote } from "./handoff.js";
 import { TaskStore } from "./task-store.js";
 import { runTask, runWorker, type WorkerConfig, type WorkerDeps, type WorkerEvent } from "./worker.js";
@@ -38,7 +38,7 @@ import { judgeRefs, policyOf, renderVerdicts, reviewerModels, workerModels, type
 import { directModel } from "./models.js";
 import { modelRoundsOf, modelWaitHold, newRunContext, readModelWait } from "./model-wait.js";
 import { outageReport, renderOutageReport, statusLineFromNote, stuckLines } from "./stuck.js";
-import { createStopNow, processSignalSource, requestStop, type SignalSource, type StopNow, type StopSignal } from "./stop.js";
+import { createStopNow, processSignalSource, requestStop, requestTaskStop, type SignalSource, type StopNow, type StopSignal } from "./stop.js";
 import { watchQueue, type WatchEnd, type WatchOptions } from "./watch.js";
 import { liveWatchOwner } from "./watch-lock.js";
 import { createMempalaceBackend, runRecall, type MemoryBackend, type RecallInput, type RecallRecord } from "./memory.js";
@@ -278,7 +278,7 @@ const USAGE = [
   "  taskctl answer --task <id> --file <path> [--tasks-dir <dir>]",
   "  taskctl run [--batch <id,id,…>] [--log <file>] [--config taskctl.json]",
   "  taskctl watch --config <file> [--resume]",
-  "  taskctl stop --tasks-dir <dir> [--now]",
+  "  taskctl stop --tasks-dir <dir> [--now] [--task <id>] [--config taskctl.json]",
   "  taskctl verify --task <id> [--viewport 1440x900,390x844] [--config taskctl.json]",
   "  taskctl done --task <id> [--tasks-dir <dir>]",
   "  taskctl check --task <id> [--tasks-dir <dir>]",
@@ -483,7 +483,7 @@ async function dispatch(argv: string[], deps: CliDeps, log: (line: string) => vo
       checkFlags(command, flags, ["config", "resume"], ["config"]);
       return watchCommand(flags, deps, log, err);
     case "stop":
-      checkFlags(command, flags, ["tasks-dir", "now"], ["tasks-dir"]);
+      checkFlags(command, flags, ["tasks-dir", "now", "task", "config"], ["tasks-dir"]);
       return stopCommand(flags, log);
     case "verify":
       checkFlags(command, flags, ["task", "viewport", "tasks-dir", "config"], ["task"]);
@@ -638,6 +638,13 @@ async function runCommand(flags: Map<string, string>, deps: CliDeps, log: (line:
     // The guard's verdicts are in the `refused` line(s) above. The board was
     // still drained, but a task that did not run must not read as clean to a script.
     log(`[scheduler] ${refused.length} task(s) refused by the budget guard; no model session was started for them`);
+  }
+  // A per-task stop is not the board's stop: the run kept going, and the tasks
+  // it took out are named here, so their absence from the rest of the run reads
+  // as the operator's decision (design §9).
+  const stoppedByTask = "stopped" in result ? result.stopped ?? [] : [];
+  if (stoppedByTask.length > 0 && !stop.now.isRequested()) {
+    log(`[scheduler] stopped by the operator: ${stoppedByTask.join(", ")}; not offered again in this run`);
   }
   // The code names why the run stopped, in D1's order: an interrupted attempt
   // that could not be confirmed outranks everything; part 1's outage return is
@@ -868,6 +875,22 @@ async function modelsCommand(flags: Map<string, string>, deps: CliDeps, log: (li
 async function stopCommand(flags: Map<string, string>, log: (line: string) => void): Promise<number> {
   const tasksDir = await tasksDirFor(flags);
   const now = flags.has("now");
+  const taskId = flags.get("task");
+  if (taskId !== undefined) {
+    // A per-task stop is only an interrupt: the graceful drain is the board's.
+    if (!now) throw new UsageError("--task is only supported with --now: a graceful stop drains the whole board");
+    if (!/^[A-Za-z0-9._-]+$/.test(taskId)) throw new UsageError(`"${taskId}" is not a task id`);
+    // Nothing running: the state the operator asked for already holds, and a
+    // request left behind would end the next attempt instead of nothing.
+    const cfg = await configFor(flags);
+    if (!await lockLive(tasksDir, taskId, cfg.lockTtlMs)) {
+      log(`nothing is running for ${taskId}; no stop requested`);
+      return 0;
+    }
+    const path = await requestTaskStop(tasksDir, taskId);
+    log(`stop requested now for ${taskId}: ${path} (its attempt is interrupted; the board keeps running)`);
+    return 0;
+  }
   const path = await requestStop(tasksDir, now ? "now" : "graceful");
   log(now ? `stop requested now: ${path} (running work is interrupted)` : `stop requested: ${path}`);
   return 0;

@@ -7,7 +7,7 @@ import { runCli, type CliDeps } from "../src/cli.js";
 import type { Execution } from "../src/execution.js";
 import { controlDir } from "../src/watch-lock.js";
 import { readAttempt } from "../src/runtime.js";
-import { stopNowRequestPath, stopRequestPath } from "../src/stop.js";
+import { stopNowRequestPath, stopRequestPath, readTaskStopNow } from "../src/stop.js";
 import { TaskStore } from "../src/task-store.js";
 import { runTask, type WorkerConfig } from "../src/worker.js";
 import { buildContinuousTask as task } from "./helpers/task-fixture.js";
@@ -131,6 +131,78 @@ it("taskctl run observes stop --now from another process, returns the task to op
   expect(lines.join("\n")).toContain("[a] stopped agent turn; cancellation confirmed");
   expect(lines.join("\n")).toContain("stopped by the operator: a; run again to continue");
 }, 10_000);
+
+it("stop --now --task stops one attempt, and the run keeps going with the board", async () => {
+  await seedTaskFile(tasks, task("a"), task("b"));
+  await writeFile(configPath, JSON.stringify({
+    tasksDir: tasks, workdir: work, lockTtlMs: 5_000, heartbeatMs: 1_000, retryLimit: 1, parallel: 1,
+  }), "utf8");
+  const agent = hangingWorker(1);
+  const lines: string[] = [];
+  const running = runCli(["run", "--config", configPath], { adapter: agent, acceptance: passAcceptance, log: (line) => lines.push(line), err: (line) => lines.push(line) });
+  await agent.started;
+
+  expect(await runCliQuiet(["stop", "--config", configPath, "--tasks-dir", tasks, "--now", "--task", "a"])).toBe(0);
+  expect(await running).toBe(0);
+
+  expect(await store.get("a")).toMatchObject({ status: "open", retries: 0 });
+  expect(await store.get("b")).toMatchObject({ status: "done" });
+  expect(await settledAttempt("a")).toMatchObject({ phase: "settled", reason: "stopped by operator" });
+  expect(lines.join("\n")).toContain("stopped by the operator: a; not offered again in this run");
+  // The board was never stopped, and the request was acted on and removed.
+  expect(await readFile(stopRequestPath(tasks), "utf8").catch(() => null)).toBeNull();
+  expect(await readTaskStopNow(tasks, "a")).toBeNull();
+}, 15_000);
+
+it("watch keeps running after a per-task stop, and does not re-offer that task", async () => {
+  await seedTaskFile(tasks, task("a"), task("b"));
+  const agent = hangingWorker(1);
+  const { watchFs } = createWatchEventSeam();
+  const running = runWatchCli({ root, tasksDir: tasks, workdir: work, agent, acceptance: passAcceptance, watch: { watchFs, fallbackMs: 1_000, debounceMs: 5 } });
+  await agent.started;
+
+  expect(await runCliQuiet(["stop", "--config", configPath, "--tasks-dir", tasks, "--now", "--task", "a"])).toBe(0);
+  await waitForConditionAsync(async () => (await store.get("b"))?.status === "done");
+  expect(await store.get("a")).toMatchObject({ status: "open", retries: 0 });
+
+  // The queue is still alive and watching: a board stop ends it cleanly.
+  expect(await runCliQuiet(["stop", "--tasks-dir", tasks])).toBe(0);
+  await expect(running).resolves.toBe(0);
+  expect(await store.get("a")).toMatchObject({ status: "open" });
+}, 15_000);
+
+it("watch keeps a single stopped task out of its queue", async () => {
+  await seedTaskFile(tasks, task("a"));
+  const agent = hangingWorker(1);
+  const { watchFs } = createWatchEventSeam();
+  const running = runWatchCli({ root, tasksDir: tasks, workdir: work, agent, acceptance: passAcceptance, watch: { watchFs, fallbackMs: 250, debounceMs: 5 } });
+  await agent.started;
+
+  expect(await runCliQuiet(["stop", "--config", configPath, "--tasks-dir", tasks, "--now", "--task", "a"])).toBe(0);
+  await waitForConditionAsync(async () => (await settledAttempt("a"))?.reason === "stopped by operator");
+  // Two fallback wakes later the task must still be out of the queue.
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  expect(await store.get("a")).toMatchObject({ status: "open", retries: 0 });
+
+  expect(await runCliQuiet(["stop", "--tasks-dir", tasks])).toBe(0);
+  await expect(running).resolves.toBe(0);
+}, 15_000);
+
+it("stop --now --task with nothing running writes nothing and says so", async () => {
+  await seedTaskFile(tasks, task("a"));
+  const lines: string[] = [];
+  expect(await runCli(["stop", "--config", configPath, "--tasks-dir", tasks, "--now", "--task", "a"], {
+    log: (line) => lines.push(line), err: () => {},
+  })).toBe(0);
+  expect(lines.join("\n")).toContain("nothing is running for a");
+  expect(await readTaskStopNow(tasks, "a")).toBeNull();
+});
+
+it("stop --task requires --now", async () => {
+  const errors: string[] = [];
+  expect(await runCli(["stop", "--tasks-dir", tasks, "--task", "a"], { log: () => {}, err: (line) => errors.push(line) })).toBe(2);
+  expect(errors.join("\n")).toContain("only supported with --now");
+});
 
 it("watch exits on stop --now mid-attempt, and the next watch needs --resume", async () => {
   await seedTaskFile(tasks, task("a"));

@@ -223,6 +223,7 @@ taskctl run --batch C,B,A   严格按给定顺序跑连续批次；每项仍独�
 taskctl watch --config taskctl.json [--resume]   常驻看板；新任务自动调度，合格任务自动成批；逐任务事件与 run 一样落 tasks/<id>/logs/run-*.log
 taskctl stop --tasks-dir tasks   请求优雅收尾；当前 attempt 结算后退出，不强杀 worker
 taskctl stop --tasks-dir tasks --now   # 另一个终端：立即中断——取消回合的进程树和正在跑的验收命令；任务回到 open，重新 run 即可
+taskctl stop --tasks-dir tasks --now --task <id>   # 只中断这一个任务当前这次 attempt：其余任务和队列照常跑；该任务在本次进程里不再被领取
 taskctl board               总台账（同时重写 .taskctl/board.md，可用浏览器打开）
 taskctl report --task <id>  单任务证据页
 taskctl accept [--note "…"] 人工放行，可附一条给下次的备注
@@ -406,6 +407,8 @@ watch 用文件事件（250ms 去抖）和 30 秒兜底扫描发现新任务；�
 一个看板只有一个 watch 所有者，记录在 `.taskctl/watch.lock`，带完整 owner generation 和 heartbeat。第二个活跃 watcher 会直接拒绝；stale / 损坏记录只诊断，不自动接管，确认旧进程已消失后需人工清理。`taskctl run` 同样不并排启动：读到活跃的 watch 记录就报出它的 owner 并以退出码 1 拒绝开跑（stale / 损坏记录不算活跃，`run` 照常启动），这样一个控制器的空证据不可能在另一个控制器正在服务时宣布停机。
 
 `stop` 只写 `.taskctl/stop.requested`，不发送进程树终止信号。watch 不再领取新任务，让当前 worker attempt 安全结算并释放记录后退出；stop 文件保留，因此下次启动必须显式 `watch --resume`。恢复清 stop 的动作发生在取得 watch 锁之后，第二个 watcher 不能清掉正在运行者的停止请求。停止的粒度是整个 attempt（可能含多个回合），不是单个回合。
+
+`stop --now --task <id>` 把范围收窄到**一个任务当前这次 attempt**：它只写 `.taskctl/stop-now.<id>.requested`，不写任何看板级 stop 文件；该任务的 attempt 最多 250 毫秒内被取消并按上面同样的方式结算（任务回 `open`、`retries` 不动、`attempt.json` 是 `settled` + `stopped by operator`），而 `run` / `watch` 与其余任务照常继续。请求在真正落到一次正在跑的 attempt 上之后就被清掉；没有 attempt 在跑时命令什么都不写、打印 `nothing is running for <id>` 并返回 0（一个早于 attempt 的请求不算数）。被这样停下的任务在**本次控制器进程里**不再被领取（`run` 打印 `stopped by the operator: <id>; not offered again in this run`；`watch` 在队列生命周期内同样不再给它），要重启它，换新的 `run` / `watch`，或先改好再跑。不带 `--now` 的 `--task` 是用法错误（优雅收尾是整板的事）。
 
 `stop --now` 在此之上**立即中断**：它多写一个 `.taskctl/stop-now.requested`，正在运行的 `run` / `watch` 在下一个调度边界看到它，正在执行的 attempt 则最多 250 毫秒内看到它（只在有 attempt 运行时轮询这一个文件，等模型窗口的 `run` 也轮询，所以另一个终端的 `stop --now` 会立刻结束那次等待），于是取消当前回合的进程树（同时请 opencode 服务停掉该会话）以及正在执行的验收命令。确认成功后，这次 attempt 记为「被操作员停止」：任务回到 `open`，被切断的验收、渲染检查和复核一律不判定，journal 记一条 `stopped`，`attempt.json` 是 `settled` + `stopped by operator`，任务锁和工作区预留都已释放——直接再跑 `taskctl run`（或 `watch --resume`）即可。被中断的 worker 会话标为不可续用，重跑会新开会话；它已经写进工作区的东西原样保留（不回滚，也不做回合后清扫）；worker 不会收到任何「请收尾」的指示，它只是被取消。`retries` 通常也不动。例外是 stop 落下时某一步已经跑完、正在记账：那一步按自己的结果记下（可能计一次重试或一轮复核），这次 attempt 随后才结算为停止；渲染验收恰好判完的情形则直接以 `done` 结束。两种情形下被中断的东西都没有被判——停止行（journal 与事件行）说的就是这一点：`no interrupted step was judged`；重试数以看板为准。领取之前的预算护栏判定不会被 stop 打断：stop 已经在等时护栏根本不会被问（没有会话启动，也没有目录读取）；护栏正在判的时候落下的 stop，会在判定结束、领取之前被看到。护栏拒绝的任务不是被中断的尝试——结局仍是护栏的 `refused`。
 

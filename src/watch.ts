@@ -117,6 +117,8 @@ export async function watchQueue(
   let heartbeatFailureReported = false;
   // When each task was last refused by the budget guard: this queue's own memory, for as long as the queue lives.
   const refusedAt = new Map<string, number>();
+  // Tasks a per-task stop ended: not offered again for as long as this queue lives.
+  const stoppedHere = new Set<string>();
   const refusedRetryMs = options.refusedRetryMs ?? REFUSED_RETRY_MS;
 
   const wake = (): void => {
@@ -201,7 +203,7 @@ export async function watchQueue(
       if (await stopOrLost()) return { reason: "stop" };
       let scheduled: Awaited<ReturnType<typeof scheduleOnce>>;
       try {
-        scheduled = await scheduleOnce(cfg, deps, runOne, runSelected, stopOrLost, refusedAt, refusedRetryMs);
+        scheduled = await scheduleOnce(cfg, deps, runOne, runSelected, stopOrLost, refusedAt, stoppedHere, refusedRetryMs);
       } catch (error) {
         if (ownershipError !== undefined) throw ownershipError;
         // A board that cannot be scheduled right now — a hand-edited file with
@@ -242,6 +244,8 @@ async function scheduleOnce(
   shouldStop: () => Promise<boolean>,
   /** When each task was last refused by the budget guard; the queue's own memory. */
   refusedAt: Map<string, number>,
+  /** Tasks a per-task stop ended: not offered again while this queue lives. */
+  stoppedHere: Set<string>,
   retryMs: number,
 ): Promise<"worked" | "wait" | "stopped" | { outage: string }> {
   // A task refused lately is *cooling*: to offer it again now would only ask
@@ -264,6 +268,7 @@ async function scheduleOnce(
   // wake, it would be refused at every wake, and the rest of the board would
   // never run.
   for (const task of board) {
+    if (stoppedHere.has(task.id)) continue;
     if (task.status === "running" && !cooling(task.id) && !await lockLive(cfg.tasksDir, task.id, cfg.lockTtlMs)) {
       candidate = task;
       break;
@@ -272,7 +277,7 @@ async function scheduleOnce(
   if (candidate === undefined) {
     // The selection still sees the whole board, because dependencies have to
     // resolve; a cooling task is only taken out of what it selected.
-    const selected = (await selectAutomaticBatch(cfg, board)).filter((id) => !cooling(id));
+    const selected = (await selectAutomaticBatch(cfg, board)).filter((id) => !cooling(id) && !stoppedHere.has(id));
     if (selected.length >= 2) {
       // The selection is fixed at this boundary. Arrivals during it are picked
       // up by a later board scan, never appended to the active batch.
@@ -288,6 +293,12 @@ async function scheduleOnce(
         return result.done.length > 0 ? "worked" : "wait";
       }
       if (result.stoppedAt !== undefined && result.outcome === "outage") return { outage: result.stoppedAt };
+      // A per-task stop inside the batch ends that task, not the queue: the
+      // batch stops there, and the stopped task is not offered again.
+      if (result.stoppedAt !== undefined && result.outcome === "stopped") {
+        stoppedHere.add(result.stoppedAt);
+        return result.done.length > 0 ? "worked" : "wait";
+      }
       // A batch that exhausted its open budget did no terminal work: wait for
       // the next event/fallback exactly like the ordinary open outcome.
       return result.done.length > 0 || (result.stoppedAt !== undefined && result.outcome !== "open")
@@ -296,7 +307,7 @@ async function scheduleOnce(
     }
     candidate = selected.length === 1
       ? board.find((task) => task.id === selected[0])
-      : readyTasks(board).find((task) => !cooling(task.id) && !held.has(task.id));
+      : readyTasks(board).find((task) => !cooling(task.id) && !held.has(task.id) && !stoppedHere.has(task.id));
   }
   if (candidate === undefined) return "wait";
   // Selection has several await boundaries. Stop and heartbeat loss must be
@@ -309,6 +320,7 @@ async function scheduleOnce(
     `watch-${process.pid}-${candidate.id}`,
   );
   if (outcome === "refused") refusedAt.set(candidate.id, Date.now());
+  if (outcome === "stopped") stoppedHere.add(candidate.id);
   if (outcome === "open" && !(await shouldStop())) {
     // The controller's decision, taken now that nothing is in flight: watch is
     // strictly serial, so this attempt was the only one. Not under a stop
