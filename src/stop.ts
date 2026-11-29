@@ -147,33 +147,14 @@ export async function createStopNow(
   // The request, if any, that already existed when this controller started.
   // A read that fails here is no request either.
   const baseline = await readStopNowRequest(tasksDir).catch(() => null);
-  let source: StopSource | undefined;
-  let settle!: (value: StopSource) => void;
-  const observed = new Promise<StopSource>((resolve) => { settle = resolve; });
+  const state = interruptState();
+  const look = watchedRequest(() => readStopNowRequest(tasksDir), baseline, state.signal);
   const kept: Array<Promise<unknown>> = [];
-  const signal = (from: StopSource): void => {
-    if (source !== undefined) return;
-    source = from;
-    settle(from);
-  };
-  // One look at the board. A read that fails counts as the baseline: it is
-  // never evidence of a request. A removed request is no request — `watch
-  // --resume` clears the file a moment after the controller started, and that
-  // must not read as a stop.
-  const look = async (): Promise<void> => {
-    let content: string | null;
-    try {
-      content = await readStopNowRequest(tasksDir);
-    } catch {
-      content = baseline;
-    }
-    if (content !== null && content !== baseline) signal("file");
-  };
   const poll = watchers(() => { void look(); }, options.pollMs ?? STOP_POLL_MS);
   const hold = poll.hold;
   const unsubscribe = options.signals?.subscribe((sig) => {
     kept.push(Promise.resolve(options.onSignal?.(sig)));
-    signal(sig);
+    state.signal(sig);
   });
   const close = async (): Promise<void> => {
     // Every later `hold()` must be inert: `close()` is the last clear there is.
@@ -182,12 +163,12 @@ export async function createStopNow(
     await Promise.all(kept);
   };
   return {
-    observed,
-    isRequested: () => source !== undefined,
-    source: () => source,
+    observed: state.observed,
+    isRequested: state.isRequested,
+    source: state.source,
     check: async () => {
       await look();
-      return source !== undefined;
+      return state.isRequested();
     },
     hold,
     task: (taskId: string) => createTaskStopNow(tasksDir, taskId, options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
@@ -206,29 +187,61 @@ export async function createTaskStopNow(
   options: { pollMs?: number } = {},
 ): Promise<TaskStopNow> {
   const baseline = await readTaskStopNow(tasksDir, taskId).catch(() => null);
+  const state = interruptState();
+  const look = watchedRequest(() => readTaskStopNow(tasksDir, taskId), baseline, state.signal);
+  const poll = watchers(() => { void look(); }, options.pollMs ?? STOP_POLL_MS);
+  return {
+    observed: state.observed,
+    isRequested: state.isRequested,
+    hold: poll.hold,
+    close: async () => poll.stop(),
+  };
+}
+
+/**
+ * The settle-once interrupt state both watchers share: the first source wins,
+ * and a later one neither replaces it nor settles `observed` again.
+ */
+function interruptState(): {
+  observed: Promise<StopSource>;
+  signal(from: StopSource): void;
+  isRequested(): boolean;
+  source(): StopSource | undefined;
+} {
   let source: StopSource | undefined;
   let settle!: (value: StopSource) => void;
   const observed = new Promise<StopSource>((resolve) => { settle = resolve; });
-  const signal = (from: StopSource): void => {
-    if (source !== undefined) return;
-    source = from;
-    settle(from);
+  return {
+    observed,
+    signal: (from) => {
+      if (source !== undefined) return;
+      source = from;
+      settle(from);
+    },
+    isRequested: () => source !== undefined,
+    source: () => source,
   };
-  const look = async (): Promise<void> => {
+}
+
+/**
+ * One look at one request file. A read that fails counts as the baseline: it is
+ * never evidence of a request. A removed request is no request — `watch
+ * --resume` clears the file a moment after the controller started, and that
+ * must not read as a stop.
+ */
+function watchedRequest(
+  read: () => Promise<string | null>,
+  baseline: string | null,
+  signal: (from: StopSource) => void,
+): () => Promise<void> {
+  return async () => {
     let content: string | null;
     try {
-      content = await readTaskStopNow(tasksDir, taskId);
+      content = await read();
     } catch {
       content = baseline;
     }
     if (content !== null && content !== baseline) signal("file");
-  };
-  const poll = watchers(() => { void look(); }, options.pollMs ?? STOP_POLL_MS);
-  return {
-    observed,
-    isRequested: () => source !== undefined,
-    hold: poll.hold,
-    close: async () => poll.stop(),
   };
 }
 
