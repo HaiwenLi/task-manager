@@ -26,9 +26,11 @@ import {
   processRun,
   pruneModelWaits,
   readModelWait,
+  refreshModelWaits,
   refusalReason,
   servedAnywhere,
   servedSince,
+  waitConfigOf,
   writeModelWait,
   type ModelRefusal,
   type ModelWaitConfig,
@@ -177,6 +179,32 @@ describe("what holds a task back", () => {
       ["a", { kind: "window", nextAt: iso(60_000), rounds: 1 }],
       ["c", { kind: "exhausted", rounds: 4 }],
     ]));
+  });
+
+  it("builds one board's deferral state: the stale record dropped, the holds read on the same chains", async () => {
+    // `a` was deferred on the chain the board has since replaced; `b` on the
+    // one it holds now. One call has to do both, or a controller can wait on a
+    // window its own prune already judged void.
+    await writeModelWait(tasks, "a", record({ chain: ["q/one"] }));
+    await writeModelWait(tasks, "b", record({ chain: ["q/two"] }));
+    const board = [
+      { id: "a", status: "open", model: "q/two" },
+      { id: "b", status: "open", model: "q/two" },
+    ];
+
+    const wait = await refreshModelWaits({ tasksDir: tasks, run, modelRounds: 4, model: "q/two" }, board);
+
+    expect(await readModelWait(tasks, "a")).toBeNull();
+    expect(await wait.hold(["a", "b"], T0)).toEqual(new Map([
+      ["b", { kind: "window", nextAt: iso(60_000), rounds: 1 }],
+    ]));
+    // The config it hands out is the one the holds were read on.
+    expect(wait.config.chains?.("a")).toEqual({ worker: ["q/two"], review: ["q/two"] });
+    const config = waitConfigOf({ tasksDir: tasks, run, modelRounds: 4, model: "q/two" }, board);
+    expect(config.tasksDir).toBe(tasks);
+    expect(config.run).toBe(run);
+    expect(config.modelRounds).toBe(4);
+    expect(config.chains?.("b")).toEqual({ worker: ["q/two"], review: ["q/two"] });
   });
 });
 

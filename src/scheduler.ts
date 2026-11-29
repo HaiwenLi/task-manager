@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { MAX_REVIEW_ROUNDS_DEFAULT, runTask, settleExhausted, type WorkerConfig, type WorkerDeps } from "./worker.js";
-import { boardChains, formatDuration, modelRoundsOf, modelWaitHolds, processRun, pruneModelWaits, type ModelWaitHold } from "./model-wait.js";
+import { formatDuration, modelRoundsOf, processRun, refreshModelWaits, type ModelWaitHold } from "./model-wait.js";
 import { pruneGuardRefusals } from "./guard-refusals.js";
 import type { Task } from "./task-file.js";
 import { draftAncestor } from "./eligibility.js";
@@ -171,9 +171,8 @@ export async function runScheduler(
     await pruneGuardRefusals(cfg.tasksDir, snapshot);
     // The chains the board holds now. A deferral written on another one is
     // dropped before anything waits for it (design §7, §18 P11).
-    const waitConfig = { tasksDir: cfg.tasksDir, run, modelRounds: modelRoundsOf(cfg), chains: boardChains(cfg, snapshot) };
-    await pruneModelWaits(waitConfig, snapshot);
-    const holdsOf = (ids: readonly string[]): Promise<Map<string, ModelWaitHold>> => modelWaitHolds(waitConfig, ids, now());
+    const wait = await refreshModelWaits(cfg, snapshot);
+    const holdsOf = (ids: readonly string[]): Promise<Map<string, ModelWaitHold>> => wait.hold(ids, now());
 
     const doneIds = new Set(snapshot.filter((task) => task.status === "done").map((task) => task.id));
     const eligible = ready(snapshot, doneIds).filter((task) => !refused.has(task.id) && !stoppedHere.has(task.id));

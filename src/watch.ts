@@ -4,7 +4,7 @@ import { mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { readyTasks, runBatch, selectAutomaticBatch } from "./batch.js";
 import { lockLive } from "./claim.js";
-import { boardChains, modelRoundsOf, modelWaitHolds, pruneModelWaits } from "./model-wait.js";
+import { refreshModelWaits } from "./model-wait.js";
 import { assertAcyclic, taskWorkdir } from "./scheduler.js";
 import { runTask, settleExhausted, type WorkerConfig, type WorkerDeps } from "./worker.js";
 import { controlDir, acquireWatchLock, heartbeatWatchLock, releaseWatchLock } from "./watch-lock.js";
@@ -262,10 +262,8 @@ async function scheduleOnce(
   // its next model window is not offered, and what the queue picks instead is
   // whatever stands behind it. A window written on a chain the board no longer
   // holds is dropped first: the owner edited the chain (design §7, P11).
-  const chainsOf = boardChains(cfg, board);
-  const waitConfig = { tasksDir: cfg.tasksDir, run: cfg.run, modelRounds: modelRoundsOf(cfg), chains: chainsOf };
-  await pruneModelWaits(waitConfig, board);
-  const held = await modelWaitHolds(waitConfig, board.filter((task) => task.status === "open").map((task) => task.id));
+  const wait = await refreshModelWaits(cfg, board);
+  const held = await wait.hold(board.filter((task) => task.status === "open").map((task) => task.id));
   let candidate = undefined as (typeof board)[number] | undefined;
   // Before anything else, and whatever the guard says about the task: a dead
   // lock must still be taken over. But a task the guard refused is left out

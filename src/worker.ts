@@ -34,8 +34,8 @@ import { clearModelCooldown, modelCooldown, nextModelCooldown, noteModelRefusal 
 import { clearGuardRefusal, recordGuardRefusal } from "./guard-refusals.js";
 import { clearTaskStop, type StopNow, type TaskStopNow } from "./stop.js";
 import {
-  DEFAULT_MODEL_KEY, addRefusal, boardChains, chainKeys, clearModelWait, coolingRefusals, deferralChains, formatDuration, mergeRefusals, modelCooldownMsOf, modelKey, modelRoundsOf,
-  modelWaitHolds, processRun, readModelWait, refusalReason, servedAnywhere, servedSince, writeModelWait, modelWaitHold,
+  DEFAULT_MODEL_KEY, addRefusal, chainKeys, clearModelWait, coolingRefusals, deferralChains, formatDuration, mergeRefusals, modelCooldownMsOf, modelKey, modelRoundsOf,
+  modelWaitHolds, processRun, readModelWait, refusalReason, servedAnywhere, servedSince, waitConfigOf, writeModelWait, modelWaitHold,
   type ModelRefusal, type ModelWaitRecord, type ModelWaitStage, type RunContext,
 } from "./model-wait.js";
 import { withMutex } from "./mutex.js";
@@ -334,9 +334,7 @@ export async function settleExhausted(
   cfg: WorkerConfig, deps: WorkerDeps, board: readonly Task[], deferred: readonly string[], now = new Date(),
 ): Promise<{ held: string[]; outage?: { taskId: string } }> {
   const run = cfg.run ?? processRun();
-  const holds = await modelWaitHolds({
-    tasksDir: cfg.tasksDir, run, modelRounds: modelRoundsOf(cfg), chains: boardChains(cfg, board),
-  }, deferred, now);
+  const holds = await modelWaitHolds(waitConfigOf({ ...cfg, run }, board), deferred, now);
   const held: string[] = [];
   for (const id of deferred) {
     const hold = holds.get(id);

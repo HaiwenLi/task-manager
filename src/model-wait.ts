@@ -79,6 +79,38 @@ export function boardChains(
   };
 }
 
+/** What a holds config is derived from: where the records live, this process's run, and the chain keys. */
+export type ModelWaitSource = ChainConfig & { tasksDir: string; run?: RunContext; modelRounds?: number };
+
+/** The holds config of one board: each task's chains as the board holds them now. */
+export function waitConfigOf(cfg: ModelWaitSource, board: readonly { id: string; model?: string }[]): ModelWaitConfig {
+  return {
+    tasksDir: cfg.tasksDir, run: cfg.run, modelRounds: modelRoundsOf(cfg),
+    chains: boardChains(cfg, board),
+  };
+}
+
+/**
+ * One board's deferral state, built in one place: the records written on a
+ * chain the board no longer holds are dropped, and the holds of any id set are
+ * read against the same config, so no caller can assemble a config the prune
+ * did not judge (design §7, P11).
+ *
+ * The drop is advisory and never throws; the hold check judges the same chain
+ * again at the claim. A controller calls this once per pass. The worker's own
+ * settle uses `waitConfigOf` alone: a board-wide drop is the controller's write,
+ * and a worker holds a claim on one task, not on the board.
+ */
+export async function refreshModelWaits(
+  cfg: ModelWaitSource,
+  board: readonly { id: string; model?: string; status: string }[],
+): Promise<{ config: ModelWaitConfig; hold: (ids: readonly string[], now?: Date) => Promise<Map<string, ModelWaitHold>> }> {
+  const config = waitConfigOf(cfg, board);
+  await pruneModelWaits(config, board);
+  return { config, hold: (ids, now) => modelWaitHolds(config, ids, now) };
+}
+
+
 /** Order matters: a reordered chain is a different chain. */
 export function sameChain(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((model, index) => model === b[index]);
