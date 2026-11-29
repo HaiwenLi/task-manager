@@ -308,9 +308,9 @@ The verdict is scoped to the task's own chain and to one controller:
   carries a deferral as well as a blocked one; that is the only open task it reopens
   (`retryRefusal`, `src/reconcile.ts`).
 - *Call.* `run --batch` does not wait for a window. A task that is deferred in a batch stops the
-  batch: the command prints the next time the task may run and exits 0, since nothing is `blocked`.
-  An outage stops the batch with the report of §7 and exit 3. *(Exit 0 meaning both "finished" and
-  "deferred" is a defect: a distinct code is an open decision — §18, P10.)*
+  batch: the command prints the next time the task may run and exits 4 — not finished, `EXIT_DEFERRED`
+  in `src/cli.ts` — since nothing is `blocked`. The owner chose 4 on 2026-11-29 so a script can tell
+  "run again then" from "finished". An outage stops the batch with the report of §7 and exit 3.
 
 ## 7. Stopping for an outage
 
@@ -329,11 +329,12 @@ The report, printed by `run` and `watch` before they exit:
   and `modelChain` and `modelFallbacks` when review inherits the worker chain.
 
 *Call.* `run` and `watch` exit with code 3 for this stop. The other codes stay as they are: `0` when
-the run finished, including when tasks ended `blocked` or `awaiting-human`. `1` for a runtime error,
-for a task blocked by a controller error, and for tasks the budget guard refused (ADR-0012). `2` for
-a usage error. Nothing is `blocked` by an outage, so after the configuration is changed a plain
-`taskctl run`, or `taskctl watch`, resumes every waiting task without a `retry` per task. A task the
-budget guard refused is not part of this report: it keeps the guard's own line. *Call.* A run that
+the run finished, including when tasks ended `blocked` or `awaiting-human`. `4` for a `run --batch`
+that stopped on a deferral: it is not finished, and it prints when to run again. `1` for a runtime
+error, for a task blocked by a controller error, and for tasks the budget guard refused (ADR-0012).
+`2` for a usage error. Nothing is `blocked` by an outage, so after the configuration is changed a
+plain `taskctl run`, or `taskctl watch`, resumes every waiting task without a `retry` per task. A task
+the budget guard refused is not part of this report: it keeps the guard's own line. *Call.* A run that
 stopped for an outage exits 3, whatever else happened in it, including a task the budget guard
 refused or a task `blocked` by a controller error — unless an interrupted attempt could not be
 confirmed, which is 1 and outranks the outage. The exit code names why the run stopped; the guard's
@@ -417,7 +418,8 @@ answer is the output of `taskctl status --stuck`.
 - *Call.* When several of the events of §6, §7 and this section fall in one run, the most serious
   decides the exit code: an unconfirmed stop (1: an execution is `uncertain` and needs reconciliation),
   then an outage stop (3), then a controller error or a guard refusal (1), then exit code 130
-  (`SIGINT`) or 143 (`SIGTERM`) for a stop by a signal, then 0.
+  (`SIGINT`), 143 (`SIGTERM`) or 149 (Windows `SIGBREAK`) for a stop by a signal, then 0. A batch
+  that stopped on a deferral is 4.
 
 ## 10. The owner's decisions
 
@@ -440,6 +442,9 @@ Each decision, and the section that implements it:
    each task, and the tool asks the owner for it; later a cheap model judges from accumulated
    per-lane descriptions (§12).
 10. `stop --now` interrupts the acceptance command as well, on the author's recommendation (§9).
+11. A `run --batch` that stopped on a deferral exits 4, not 0 as if it had finished (§6, §7).
+12. A task-scoped `stop --now --task <id>` is built: the motivation is per-task, and the board-wide
+    control is the default only (§9).
 
 ## 11. Escalation feedback
 
@@ -525,7 +530,8 @@ One per item of §14:
   leaves it `open`; the stuck list shows a deferral from its first round; an acceptance only off the
   task's chain leaves the task deferred and does not stop the run; `run` refuses to start beside a
   live watch lock and starts beside a stale one; a restart continues a deferral's round count and
-  first-refusal time instead of starting again at round 0, and the review counts its rounds anew.
+  first-refusal time instead of starting again at round 0, and the review counts its rounds anew;
+  a batch that stops on a deferral exits 4 and prints the next time.
 - part 1, the review stage: a refused reviewer round defers the task and writes
   `review-pending.json` while the task stays `open`; a timed-out reviewer keeps the park; a crashed
   one ends `awaiting-human`.
@@ -713,7 +719,6 @@ hold, and what the review removed was claims it could not carry.
 | P7 | Remove the unreachable quota branch: the hint list, the classifier, `quotaBackoffMs` and `quotaPause`. | §6 |
 | P8 | The guard-refusal fact has one store: `.taskctl/guard-refusals.json`, not that record and the watch queue's memory. | §6 |
 | P9 | A pass whose every dispatch was a deferral does not count toward the scheduler's pass budget. | §6 |
-| P10 | A deferred `run --batch` does not exit 0 as if it had finished; the distinct code is an open decision. | §6 |
 | P11 | Editing the chain clears the deferral windows of the tasks whose chain changed. | §7 |
 | P12 | `stop --now --task <id>`: the motivation is per-task, the control is board-wide. | §9 |
 | P15 | One channel to the worker: the rework note keeps its status line and stops carrying the verdict beside `rework.md`. | §11 |
@@ -721,13 +726,13 @@ hold, and what the review removed was claims it could not carry.
 
 **Landed since the review.** The P16–P18 lane work, the model-trouble items above, and the Windows
 interrupt, on 2026-11-29: P4 (an acceptance anywhere is read before an outage), P2 (`run` refuses
-beside a live watch lock), P3 (the round count is anchored to the persisted record), P13 (SIGBREAK is
-subscribed on Windows; window close and `taskkill` stay on the lock-TTL reconcile path), P14 (the
-render check is a cancellable, confirmed execution like a gate), P16 (a lane flag without a terminal
-may only be `complex`, and the record carries the true source), P17 (`taskctl lanes` is gone; the
-example log is the only store), and P18 (a split child inherits the parent's lane and the split path
-records an example). The markers in §4.2, §6, §9 and §12 are removed, and §13 carries the
-regressions.
+beside a live watch lock), P3 (the round count is anchored to the persisted record), P10 (a deferred
+batch exits 4, not 0), P13 (SIGBREAK is subscribed on Windows; window close and `taskkill` stay on
+the lock-TTL reconcile path), P14 (the render check is a cancellable, confirmed execution like a
+gate), P16 (a lane flag without a terminal may only be `complex`, and the record carries the true
+source), P17 (`taskctl lanes` is gone; the example log is the only store), and P18 (a split child
+inherits the parent's lane and the split path records an example). The markers in §4.2, §6, §9 and
+§12 are removed, and §13 carries the regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

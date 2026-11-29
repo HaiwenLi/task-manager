@@ -263,6 +263,9 @@ class UsageError extends Error {}
 /** The run stopped because every model refused (design §7): exit code 3, whatever else happened in it. */
 export const EXIT_OUTAGE = 3;
 
+/** A batch stopped on a deferral: the work is not finished, and its next time was printed (design §6). */
+export const EXIT_DEFERRED = 4;
+
 /** Exit code of a controller that was stopped: the signal's own number, or 0 for a request from the board; 1 outranks both when an interrupted attempt is uncertain. */
 export const SIGNAL_EXIT_CODES: Readonly<Record<StopSignal, number>> = { SIGINT: 130, SIGTERM: 143, SIGBREAK: 149 };
 
@@ -649,10 +652,16 @@ async function runCommand(flags: Map<string, string>, deps: CliDeps, log: (line:
   }
   // An outage is 3 whatever else happened — refused tasks and controller
   // errors are printed beside the report (part 1, design §7).
+  // A batch that stopped on a deferral has not finished: it stopped because a
+  // model window is not open, and the next time was printed above. Exit 0 would
+  // say "finished" to a script (design §6, §7).
+  const batchDeferred = batch !== undefined
+    && "stoppedAt" in result && result.stoppedAt !== undefined && result.deferredUntil !== undefined;
   if (outageTaskId !== undefined) return EXIT_OUTAGE;
   if (stop.now.isRequested()) stop.report("scheduler", log);
   if (controllerErrors > 0) return 1;
   if (refused.length > 0) return 1;
+  if (batchDeferred && code === undefined) return EXIT_DEFERRED;
   return code ?? 0;
 }
 

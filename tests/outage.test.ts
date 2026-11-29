@@ -6,7 +6,7 @@ import { TaskStore } from "../src/task-store.js";
 import type { Task } from "../src/task-file.js";
 import { runScheduler, type SchedulerOptions } from "../src/scheduler.js";
 import { selectAutomaticBatch } from "../src/batch.js";
-import { EXIT_OUTAGE, runCli } from "../src/cli.js";
+import { EXIT_DEFERRED, EXIT_OUTAGE, runCli } from "../src/cli.js";
 import { retryTask } from "../src/reconcile.js";
 import { resetGuardState } from "../src/budget.js";
 import type { AgentAdapter } from "../src/adapters/types.js";
@@ -475,7 +475,7 @@ describe("taskctl run --batch", () => {
     expect(await store.get("002-b")).toMatchObject({ status: "open" });
   });
 
-  it("says when a deferred task may run again, and exits 0", async () => {
+  it("says when a deferred task may run again, and exits 4: not finished", async () => {
     await seedTaskFile(tasks, buildContinuousTask("001-a", { model: "q/one" }), buildContinuousTask("002-b", { model: "q/one" }));
     const configPath = join(root, "taskctl.json");
     await writeFile(configPath, JSON.stringify({
@@ -487,7 +487,8 @@ describe("taskctl run --batch", () => {
       adapter: refusing(), acceptance: passAcceptance, log: (line) => { lines.push(line); }, err: (line) => { lines.push(line); },
     });
 
-    expect(code).toBe(0);
+    expect(code).toBe(EXIT_DEFERRED);
+    expect(code).toBe(4);
     expect(lines.some((line) => /^\[batch\] stopped at 001-a \(open\); deferred until \S+, run again then; unclaimed: 001-a, 002-b$/.test(line))).toBe(true);
   });
 });
