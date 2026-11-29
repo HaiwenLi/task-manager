@@ -61,6 +61,35 @@ if ($Model) {
 }
 $config | ConvertTo-Json | Set-Content (Join-Path $root "taskctl.json") -Encoding utf8
 
+function Read-TextFile([string]$Path) {
+  if (-not (Test-Path -PathType Leaf $Path)) { return "" }
+  $text = $null
+  try {
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+      $reader = New-Object System.IO.StreamReader($stream)
+      $text = $reader.ReadToEnd()
+      $reader.Close()
+    } finally { $stream.Close() }
+  } catch { return "" }
+  if ($null -eq $text) { return "" }
+  return $text
+}
+
+function Assert-NoPromptLeak([string]$TaskDir, [string[]]$Needles) {
+  $candidates = @(
+    Get-ChildItem -Path $TaskDir -Recurse -File -Include *.md,*.txt,*.json,*.jsonl -ErrorAction SilentlyContinue
+  )
+  foreach ($file in $candidates) {
+    $text = Read-TextFile $file.FullName
+    foreach ($needle in $Needles) {
+      if ($needle -and $text.Contains($needle)) {
+        throw "不应在 $($file.FullName) 里看到返工判据原文：$needle"
+      }
+    }
+  }
+}
+
 @'
 ---
 schema: taskctl/v1
@@ -114,8 +143,19 @@ try {
   taskctl run --config taskctl.json
   $report = taskctl report --task 001-hello --tasks-dir (Join-Path $root "tasks")
   $status = (taskctl status --tasks-dir (Join-Path $root "tasks")) -join "`n"
+  $taskDir = Join-Path $root "tasks\001-hello"
   Write-Host "`n$report"
   Write-Host "`n$status"
+  if (Test-Path (Join-Path $taskDir "models.json")) {
+    Write-Host "`nSMOKE FAIL：不应再写出 tasks/001-hello/models.json"
+    exit 1
+  }
+  $rework = Read-TextFile (Join-Path $taskDir "rework.md")
+  if ($rework.Contains("断言失败：") -or $rework.Contains("独立复核没有通过") -or $rework.Contains("控制器的验收命令失败了")) {
+    Write-Host "`nSMOKE FAIL：成功冒烟后不应留下带判据原文的 rework.md"
+    exit 1
+  }
+  Assert-NoPromptLeak $taskDir @("断言失败：", "独立复核没有通过", "控制器的验收命令失败了")
   if ($status -match "001-hello\s+done") { Write-Host "`nSMOKE PASS"; exit 0 }
   Write-Host "`nSMOKE FAIL：任务没有到 done"
   exit 1

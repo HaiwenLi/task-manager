@@ -106,6 +106,46 @@ function Invoke-Taskctl([string]$Name, [string]$CliArgs) {
   return [pscustomobject]@{ Code = $process.ExitCode; Out = (Read-TextFile $outFile); Err = (Read-TextFile $errFile) }
 }
 
+function Invoke-TaskctlAt([string]$Dir, [string]$Name, [string]$CliArgs) {
+  $safe = ($Name -replace '[^A-Za-z0-9._-]', '-')
+  $outFile = Join-Path $Dir "$safe.out.log"
+  $errFile = Join-Path $Dir "$safe.err.log"
+  $process = Start-Process -FilePath "node" -ArgumentList "`"$tsx`" `"$entry`" $CliArgs" -WorkingDirectory $Dir -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+  $process.WaitForExit()
+  return [pscustomobject]@{ Code = $process.ExitCode; Out = (Read-TextFile $outFile); Err = (Read-TextFile $errFile) }
+}
+
+function Invoke-CmdAt([string]$Dir, [string]$Name, [string]$CommandLine) {
+  $safe = ($Name -replace '[^A-Za-z0-9._-]', '-')
+  $outFile = Join-Path $Dir "$safe.out.log"
+  $errFile = Join-Path $Dir "$safe.err.log"
+  $process = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", $CommandLine -WorkingDirectory $Dir -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+  $process.WaitForExit()
+  return [pscustomobject]@{ Code = $process.ExitCode; Out = (Read-TextFile $outFile); Err = (Read-TextFile $errFile) }
+}
+
+function New-CheckProject([string]$Name, [hashtable]$Config) {
+  $dir = Join-Path $root $Name
+  $tasksDir = Join-Path $dir "tasks"
+  $workDir = Join-Path $dir "work"
+  New-Item -ItemType Directory -Force -Path $tasksDir, $workDir | Out-Null
+  $full = @{
+    tasksDir = "tasks"
+    workdir = "work"
+    opencodeBin = $OpencodeExe
+    model = $Model
+    parallel = 1
+    turnTimeoutMs = 180000
+    acceptanceTimeoutMs = 60000
+    maxTurnsPerSession = 3
+    maxSessionsPerTask = 1
+    retryLimit = 1
+  }
+  foreach ($key in $Config.Keys) { $full[$key] = $Config[$key] }
+  $full | ConvertTo-Json | Set-Content (Join-Path $dir "taskctl.json") -Encoding utf8
+  return [pscustomobject]@{ Root = $dir; Tasks = $tasksDir; Work = $workDir; Config = (Join-Path $dir "taskctl.json") }
+}
+
 # 注册守卫不耗模型额度，两种模式都跑（与 smoke.ps1 相同的理由）。
 $board = Invoke-Taskctl "status" "status --tasks-dir tasks"
 Write-Host "临时项目：$root"
@@ -121,16 +161,27 @@ if ($board.Out -match "ignored \(") {
   [Console]::Error.WriteLine("看板里有被忽略的文件：$($board.Out)")
   exit 1
 }
-if (-not $Live) {
-  Write-Host ""
-  Write-Host "未加 -Live，只准备了环境并校验了注册。真跑："
-  Write-Host "  pwsh -File scripts/live-phase2.ps1 -Live"
-  exit 0
-}
 
 $checks = New-Object System.Collections.Generic.List[object]
 function Add-Check([string]$Name, [bool]$Ok, [string]$Detail) {
   $checks.Add([pscustomobject]@{ Check = $Name; Result = $(if ($Ok) { "PASS" } else { "FAIL" }); Detail = $Detail })
+}
+function Finish-Checks([string]$Label) {
+  Write-Host ""
+  $checks | Format-Table -AutoSize -Wrap | Out-String -Width 200 | Write-Host
+  $failed = @($checks | Where-Object { $_.Result -eq "FAIL" }).Count
+  if ($failed -eq 0) {
+    Write-Host "$Label PASS ($($checks.Count) checks)"
+    return 0
+  }
+  Write-Host "$Label FAIL：$failed 项断言失败"
+  return 1
+}
+function Read-RunLogAt([string]$TasksDir, [string]$Id) {
+  $dir = Join-Path $TasksDir "$Id\logs"
+  if (-not (Test-Path $dir)) { return "" }
+  $files = @(Get-ChildItem $dir -Filter "run-*.log" -File)
+  return [string](($files | ForEach-Object { Read-TextFile $_.FullName }) -join "`n")
 }
 function Read-State([string]$Id) {
   $path = Join-Path $tasks "$Id\execution-state.json"
@@ -147,6 +198,102 @@ function Read-RunLog([string]$Id) {
   if (-not (Test-Path $dir)) { return "" }
   $files = @(Get-ChildItem $dir -Filter "run-*.log" -File)
   return [string](($files | ForEach-Object { Read-TextFile $_.FullName }) -join "`n")
+}
+
+# --- 0. 零派发检查：只碰 CLI / 看板状态，不启动成功回合 ---
+$p2 = New-CheckProject "check-p2" @{}
+$p2WatchOut = Join-Path $p2.Root "watch.out.log"
+$p2WatchErr = Join-Path $p2.Root "watch.err.log"
+$p2Watch = Start-Process -FilePath "node" -ArgumentList "`"$tsx`" `"$entry`" watch --config taskctl.json" -WorkingDirectory $p2.Root -NoNewWindow -PassThru -RedirectStandardOutput $p2WatchOut -RedirectStandardError $p2WatchErr
+$null = $p2Watch.Handle
+$p2Lock = Join-Path $p2.Root ".taskctl\watch.lock"
+try {
+  $deadline = (Get-Date).AddSeconds(30)
+  while (-not (Test-Path $p2Lock) -and (Get-Date) -lt $deadline -and -not $p2Watch.HasExited) { Start-Sleep -Milliseconds 300 }
+  $p2Run = Invoke-TaskctlAt $p2.Root "run-beside-watch" "run --config taskctl.json"
+  $p2Text = ($p2Run.Out + "`n" + $p2Run.Err).Trim()
+  Add-Check "P2 run refuses beside a live watch lock" ($p2Run.Code -eq 1 -and $p2Text.Contains("live watch")) "exit $($p2Run.Code); $p2Text"
+} finally {
+  $null = Invoke-TaskctlAt $p2.Root "stop-watch" "stop --tasks-dir tasks"
+  if (-not $p2Watch.WaitForExit(60000)) { Stop-Process -Id $p2Watch.Id -Force }
+}
+
+# 探针模型：回合会立刻 turn-failed，跑出一条真实推迟窗口，退出 4（不跑成功回合）。
+$p10 = New-CheckProject "check-p10" @{
+  model = "taskctl-probe/nonexistent-model-xyz"
+  allowedModels = @("taskctl-probe/nonexistent-model-xyz")
+  modelRounds = 2
+  modelCooldownMs = 30000
+}
+Write-SimpleTask (Join-Path $p10.Tasks "001-a.md") "001-a"
+Write-SimpleTask (Join-Path $p10.Tasks "002-b.md") "002-b"
+$p10Run = Invoke-TaskctlAt $p10.Root "batch-deferred" "run --batch 001-a,002-b --config taskctl.json"
+$p10Text = ($p10Run.Out + "`n" + $p10Run.Err).Trim()
+Add-Check "P10 run --batch exits 4 when a task enters model deferral" ($p10Run.Code -eq 4 -and $p10Text.Contains("[batch] stopped at 001-a (open); deferred until")) "exit $($p10Run.Code); $p10Text"
+
+$p16 = New-CheckProject "check-p16" @{}
+$addCmd = "echo.| node `"$tsx`" `"$entry`" add `"quick lane without terminal`" --quick --tasks-dir tasks --id 001-q"
+$p16Add = Invoke-CmdAt $p16.Root "add-quick-no-terminal" $addCmd
+$p16Text = ($p16Add.Out + "`n" + $p16Add.Err).Trim()
+Add-Check "P16 add --quick is rejected without a terminal" ($p16Add.Code -eq 2 -and $p16Text.Contains("--quick needs a terminal")) "exit $($p16Add.Code); $p16Text"
+
+$p17 = New-CheckProject "check-p17" @{}
+$p17Run = Invoke-TaskctlAt $p17.Root "lanes-command" "lanes"
+$p17Text = ($p17Run.Out + "`n" + $p17Run.Err).Trim()
+Add-Check "P17 taskctl lanes is gone" ($p17Run.Code -eq 2 -and $p17Text.Contains('unknown command "lanes"')) "exit $($p17Run.Code); $p17Text"
+
+$p5 = New-CheckProject "check-p5" @{ modelChain = @($Model, "zhipuai/glm-5.3"); allowedProviders = @("zhipuai-coding-plan") }
+$p5Models = Invoke-TaskctlAt $p5.Root "models-mixed-chain" "models --config taskctl.json"
+$p5Text = ($p5Models.Out + "`n" + $p5Models.Err).Trim()
+$p5Mixed = $p5Models.Code -eq 1 -and $p5Text.Contains("放行") -and $p5Text.Contains("拒绝")
+Add-Check "P5 models prints allow and deny lines for a mixed chain" $p5Mixed "exit $($p5Models.Code); $p5Text"
+
+$p8 = New-CheckProject "check-p8" @{ model = "zhipuai/glm-5.3" }
+Write-SimpleTask (Join-Path $p8.Tasks "001-a.md") "001-a"
+$p8Run = Invoke-TaskctlAt $p8.Root "run-guard-refused" "run --batch 001-a --config taskctl.json"
+$p8WatchOut = Join-Path $p8.Root "watch-guard.out.log"
+$p8WatchErr = Join-Path $p8.Root "watch-guard.err.log"
+$p8Watch = Start-Process -FilePath "node" -ArgumentList "`"$tsx`" `"$entry`" watch --config taskctl.json" -WorkingDirectory $p8.Root -NoNewWindow -PassThru -RedirectStandardOutput $p8WatchOut -RedirectStandardError $p8WatchErr
+$null = $p8Watch.Handle
+try {
+  Start-Sleep -Seconds 4
+  $p8Log = Read-RunLogAt $p8.Tasks "001-a"
+  $p8GuardRecord = Test-Path (Join-Path $p8.Root ".taskctl\guard-refusals.json")
+  Add-Check "P8 guard refusal leaves a board record" ($p8Run.Code -eq 1 -and $p8GuardRecord) "run exit $($p8Run.Code); record present: $p8GuardRecord"
+  Add-Check "P8 watch does not claim a refused task during cooldown" (-not $p8Log.Contains("[001-a] claimed")) "log: $p8Log"
+} finally {
+  $null = Invoke-TaskctlAt $p8.Root "stop-p8-watch" "stop --tasks-dir tasks"
+  if (-not $p8Watch.WaitForExit(60000)) { Stop-Process -Id $p8Watch.Id -Force }
+}
+
+# 护栏会拒掉的模型：只验证旧推迟窗口被清掉，不启动会话、不花额度。
+$p11 = New-CheckProject "check-p11" @{ model = "zhipuai/glm-5.3" }
+Write-SimpleTask (Join-Path $p11.Tasks "001-a.md") "001-a"
+New-Item -ItemType Directory -Force -Path (Join-Path $p11.Tasks "001-a") | Out-Null
+$p11Future = (Get-Date).AddMinutes(5).ToString("o")
+$p11Now = (Get-Date).ToString("o")
+@{
+  runId = "stale-chain-window"
+  stage = "worker"
+  rounds = 1
+  firstRefusedAt = $p11Now
+  refusals = @(@{ model = "zhipuai/glm-4-flash"; at = $p11Now; reason = "old chain"; source = "turn" })
+  chain = @("zhipuai/glm-4-flash")
+  nextAt = $p11Future
+  updatedAt = $p11Now
+} | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $p11.Tasks "001-a\model-wait.json") -Encoding utf8
+$p11Run = Invoke-TaskctlAt $p11.Root "run-chain-replaced" "run --batch 001-a --config taskctl.json"
+$p11Log = Read-RunLogAt $p11.Tasks "001-a"
+$waitGone = -not (Test-Path (Join-Path $p11.Tasks "001-a\model-wait.json"))
+Add-Check "P11 clears a stale deferral when the chain changes" ($waitGone -and $p11Run.Code -eq 1 -and -not $p11Log.Contains("[001-a] claimed")) "wait cleared: $waitGone; exit $($p11Run.Code); log: $p11Log"
+
+if (-not $Live) {
+  $offlineCode = Finish-Checks "LIVE PHASE 2 (offline checks)"
+  if ($offlineCode -ne 0) { exit $offlineCode }
+  Write-Host ""
+  Write-Host "未加 -Live，零派发检查已通过。花额度真跑："
+  Write-Host "  pwsh -File scripts/live-phase2.ps1 -Live"
+  exit 0
 }
 
 # --- 1. run --batch a,b：跨任务 session 复用与 run 入口的逐任务证据 ---
@@ -234,8 +381,6 @@ try {
 }
 Add-Check "the restarted watch drains to exit 0 through stop" ($restartStop.Code -eq 0 -and $restartExit -eq 0) "stop exit $($restartStop.Code); watch exit $restartExit"
 
-Write-Host ""
-$checks | Format-Table -AutoSize -Wrap | Out-String -Width 200 | Write-Host
 Write-Host "watch stdout:"
 Write-Host (Read-TextFile $watchOut)
 $watchErrText = Read-TextFile $watchErr
@@ -243,7 +388,5 @@ if ($watchErrText.Trim().Length -gt 0) { Write-Host "watch stderr:"; Write-Host 
 Write-Host "b journal:"
 Write-Host $journalB
 
-$failed = @($checks | Where-Object { $_.Result -eq "FAIL" }).Count
-if ($failed -eq 0) { Write-Host "LIVE PHASE 2 PASS ($($checks.Count) checks)"; exit 0 }
-Write-Host "LIVE PHASE 2 FAIL：$failed 项断言失败"
-exit 1
+$liveCode = Finish-Checks "LIVE PHASE 2"
+exit $liveCode
