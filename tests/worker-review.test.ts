@@ -131,11 +131,12 @@ describe("worker review stage", () => {
     expect(task.reviewRounds).toBe(1);
     expect(sessions).toEqual([undefined, "s"]);
     expect(prompts[1]).toContain("review-failed");
-    expect(prompts[1]).toContain("宽度仍写死");
+    // One channel: the verdict is in rework.md, not repeated in the note or the prompt.
+    expect(prompts[1]).not.toContain("宽度仍写死");
     expect(review).toHaveBeenCalledTimes(2);
     const note = await latestNote(tasks, "a");
     expect(note?.markdown).toContain("review-failed");
-    expect(note?.markdown).toContain("宽度仍写死");
+    expect(note?.markdown).not.toContain("宽度仍写死");
   });
 
   it("a task without criteria never reaches done on its own", async () => {

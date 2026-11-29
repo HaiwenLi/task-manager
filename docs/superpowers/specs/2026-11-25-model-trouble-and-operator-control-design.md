@@ -481,8 +481,8 @@ Each decision, and the section that implements it:
   the corrections section the learning loop added (`## 同类任务上人工给过的纠正`, ADR-0011): that one
   carries what a person corrected on other tasks; this file carries why this task's last turn was
   sent back. The worker is not handed the same verdict twice: the reasons reach it through the
-  document, and the note keeps its status line for the board. *(As built, the note still carries the
-  full verdict beside the document — §18, P15.)*
+  document, and the note keeps its status line for the board (`reviewNote` and the acceptance note in
+  `src/worker.ts`).
 - *Call.* Adding the line is a change to a spec-fixed prompt. As ADR-0011 and ADR-0013 handle theirs,
   the task that changes `src/protocol.ts` is `risk: high` and needs the owner's signature before it
   is merged. The wording above is what the owner signs.
@@ -547,7 +547,8 @@ One per item of §14:
   and exits 149; `stop --now --task <id>` ends that task's attempt and leaves the run serving the
   rest of the board, and the task is not offered again in that process.
 - part 3: a rework turn is pointed at `rework.md` and the document carries the verdict; a carried
-  document keeps its time; a lifecycle verdict writes no document.
+  document keeps its time; a lifecycle verdict writes no document; the handoff note keeps its status
+  line and not a second copy of the verdict.
 - part 4: a lane without a terminal cannot be `quick` or `simple`, and the recorded source is `flag`,
   `terminal` or `script` as it happened; `taskctl lanes` is gone and the example log is untouched by
   the removal; a split child inherits the parent's lane, whatever execution the planner chose, and the
@@ -725,7 +726,6 @@ hold, and what the review removed was claims it could not carry.
 | P8 | The guard-refusal fact has one store: `.taskctl/guard-refusals.json`, not that record and the watch queue's memory. | §6 |
 | P9 | A pass whose every dispatch was a deferral does not count toward the scheduler's pass budget. | §6 |
 | P11 | Editing the chain clears the deferral windows of the tasks whose chain changed. | §7 |
-| P15 | One channel to the worker: the rework note keeps its status line and stops carrying the verdict beside `rework.md`. | §11 |
 | P19 | The cooldown/lease redesign the TRIZ lens asked for: per-(task, stage, model) refusal history, and a board-level epoch-fenced probe lease so one task's refusal cannot suppress an independent task's probe. Not in this round; the scoped evidence rule above removes the false verdict it was aimed at. | §4.2, §6 |
 
 **Landed since the review.** The P16–P18 lane work, the model-trouble items above, and the Windows
@@ -733,11 +733,11 @@ interrupt, on 2026-11-29: P4 (an acceptance anywhere is read before an outage), 
 beside a live watch lock), P3 (the round count is anchored to the persisted record), P10 (a deferred
 batch exits 4, not 0), P12 (`stop --now --task <id>` stops one attempt and leaves the board running),
 P13 (SIGBREAK is subscribed on Windows; window close and `taskkill` stay on the lock-TTL reconcile
-path), P14 (the render check is a cancellable, confirmed execution like a gate), P16 (a lane flag
-without a terminal may only be `complex`, and the record carries the true source), P17 (`taskctl
-lanes` is gone; the example log is the only store), and P18 (a split child inherits the parent's lane
-and the split path records an example). The markers in §4.2, §6, §9 and §12 are removed, and §13
-carries the regressions.
+path), P14 (the render check is a cancellable, confirmed execution like a gate), P15 (the rework note
+keeps only its status line; the verdict is in `rework.md`), P16 (a lane flag without a terminal may
+only be `complex`, and the record carries the true source), P17 (`taskctl lanes` is gone; the example
+log is the only store), and P18 (a split child inherits the parent's lane and the split path records
+an example). The markers in §4.2, §6, §9, §11 and §12 are removed, and §13 carries the regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

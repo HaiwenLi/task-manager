@@ -336,6 +336,9 @@ describe("an acceptance failure", () => {
     // One line pointing at the file: the document itself is not in the prompt.
     expect(turns[1]!.text).not.toContain("返工说明");
     expect(turns[1]!.text).not.toContain("## 需要改变什么");
+    // The handoff note keeps its status line; the verdict is not handed over twice.
+    expect(turns[1]!.text).toContain("acceptance-failed");
+    expect(turns[1]!.text).not.toContain("断言失败： expected 2, got 1");
     expect(turns[1]!.rework).toContain("# 返工说明：任务 A（a）");
     expect(turns[1]!.rework).toContain("控制器的验收命令失败了（exit 1）。");
     expect(turns[1]!.rework).toContain("验收命令：npm test");
@@ -343,13 +346,14 @@ describe("an acceptance failure", () => {
     expect(turns[1]!.rework).toContain(`taskctl done --task a --tasks-dir "${tasks}"`);
   });
 
-  it("still writes the acceptance-failed handoff note it wrote before", async () => {
+  it("keeps only its status line in the handoff note; the verdict lives in rework.md", async () => {
     await seed();
     const { adapter } = recorder();
     await runTask(config(), { store, adapter, acceptance: gate(failed, passed), review: async () => passVerdict }, await store.get("a"), "w1");
     const note = await latestNote(tasks, "a");
     expect(note?.markdown).toContain("## Status\nacceptance-failed");
-    expect(note?.markdown).toContain("断言失败： expected 2, got 1");
+    // One channel: the worker is handed the verdict through rework.md, not twice.
+    expect(note?.markdown).not.toContain("断言失败： expected 2, got 1");
   });
 
   it("is written for a continuous task as well, after its escalation", async () => {
@@ -378,7 +382,7 @@ describe("an acceptance failure", () => {
 });
 
 describe("a failed review", () => {
-  it("is written to rework.md with each failed criterion, the reviewer's evidence and the defects, and the review note stays", async () => {
+  it("is written to rework.md with each failed criterion, the reviewer's evidence and the defects; the note keeps its status line only", async () => {
     await seed();
     const { turns, adapter } = recorder();
 
@@ -390,9 +394,11 @@ describe("a failed review", () => {
     expect(turns[1]!.rework).toContain("- 🔴 宽度改为自适应");
     expect(turns[1]!.rework).toContain(`taskctl done --task a --tasks-dir "${tasks}"`);
     expect(turns[1]!.text).toContain(pointer());
+    expect(turns[1]!.text).toContain("review-failed");
+    expect(turns[1]!.text).not.toContain("🔴 宽度改为自适应");
     const note = await latestNote(tasks, "a");
     expect(note?.markdown).toContain("## Status\nreview-failed");
-    expect(note?.markdown).toContain("🔴 宽度改为自适应");
+    expect(note?.markdown).not.toContain("🔴 宽度改为自适应");
   });
 
   it("is written for a verdict that blocks the task, so a retry is told the last one", async () => {

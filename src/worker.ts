@@ -1916,9 +1916,11 @@ async function accept(r: Run): Promise<"done" | "blocked" | "retry" | "open" | "
     const seq = ((await latestNote(r.cfg.tasksDir, r.task.id))?.seq ?? 0) + 1;
     await writeNote(r.cfg.tasksDir, {
       task: r.task.id, seq, status: "acceptance-failed",
-      done: `控制器验收失败（exit ${result.exitCode ?? "null"}），将带着本次证据返工。`,
-      found: `fingerprint: ${streak.fingerprint} (${streak.count}/${limit})\n${(result.output ?? "").slice(-4_000)}`,
-      next: "根据上面的控制器验收输出修复；先做有界定向自验，不要无意义重复全量验收。",
+      // One channel: the verdict is in rework.md; the note keeps the status line
+      // the board and the worker's handoff section need, and no second copy.
+      done: `控制器验收失败（exit ${result.exitCode ?? "null"}）；原因和要改的内容在 rework.md`,
+      found: "-",
+      next: "按 rework.md 修复后请求完成",
       files: [],
     });
     // The explicit record of an automatic rework round. The metrics that keep
@@ -2339,7 +2341,7 @@ async function judge(
   r.rework = reviewRework(rounds, result);
   const seq = ((await latestNote(r.cfg.tasksDir, id))?.seq ?? 0) + 1;
   await owned(r, async () => {
-    await writeNote(r.cfg.tasksDir, reviewNote(r.task, seq, result));
+    await writeNote(r.cfg.tasksDir, reviewNote(r.task, seq));
     // Ordinary review rework continues inside this claim and resumes the same
     // worker session. `open` is reserved for an actual later scheduler attempt.
     await r.deps.store.setStatus(id, "running");
@@ -2400,15 +2402,16 @@ function renderAcceptance(record: Record<string, unknown>): string {
   ].join("\n");
 }
 
-/** The rework note: what failed, and exactly what has to change. */
-function reviewNote(task: Task, seq: number, result: ReviewResult): HandoffNote {
+/** The rework note: the status line only; what failed and what has to change is in rework.md. */
+function reviewNote(task: Task, seq: number): HandoffNote {
   return {
     task: task.id,
     seq,
     status: "review-failed",
-    done: result.summary || "复核未通过",
-    found: result.criteria.filter((criterion) => !criterion.pass).map((criterion) => `${criterion.id}: ${criterion.evidence}`).join("; ") || "未报告逐条依据",
-    next: result.defects.length > 0 ? result.defects.join("; ") : "按未通过的验收标准返工",
+    // One channel: the verdict is in rework.md (design §11), not repeated here.
+    done: "独立复核未通过；原因和要改的内容在 rework.md",
+    found: "-",
+    next: "按 rework.md 返工后请求完成",
     files: [],
   };
 }

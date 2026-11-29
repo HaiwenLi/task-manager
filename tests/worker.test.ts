@@ -471,7 +471,9 @@ describe("runWorker — 失败核算", () => {
     expect(adapter.calls).toHaveLength(2);
     expect(adapter.calls[1].sessionId).toBe("ses-a1");
     expect(adapter.calls[1].text).toContain("acceptance-failed");
-    expect(adapter.calls[1].text).toContain("断言失败： expected 2, got 1");
+    // One channel: the failure output is in rework.md; the note keeps the status line.
+    expect(adapter.calls[1].text).not.toContain("断言失败： expected 2, got 1");
+    expect(adapter.calls[1].text).toContain("rework.md");
     expect(store.task("a").sessions).toEqual(["ses-a1"]);
   });
 
