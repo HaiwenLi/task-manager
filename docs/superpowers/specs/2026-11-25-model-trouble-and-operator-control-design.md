@@ -211,8 +211,10 @@ The verdict is scoped to the task's own chain and to one controller:
   model at once. Every round starts again at the head of the chain, and rounds are one window apart
   (`modelCooldownMs`, 60 000 ms by default). A cycle wrap (`chainCycles`, default 0) re-probes
   refused models inside the same round, outside the shared window; at the default it never happens.
-  The per-task rotation position in `tasks/<id>/models.json` is still written (`src/models.ts`)
-  although every round starts at the head: it is dead weight and is to be removed (§18, P6).
+  The walk belongs to the attempt and is written nowhere: a round is one attempt, so the position
+  and the wrap count live in its memory and die with it (`rotateModel`, `resetRotation` in
+  `src/models.ts`). No task directory carries a `models.json`; a file an older version left there is
+  neither read nor rewritten.
 - A **refusal** is what the adapter reports as a provider failure (`failure: "provider"`), whether or
   not the turn had already done work. *Call.* The adapter cannot tell a refusal before any work from
   a provider error after some work, and a provider error is not the task's fault either way: such a
@@ -553,6 +555,9 @@ One per item of §14:
   `terminal` or `script` as it happened; `taskctl lanes` is gone and the example log is untouched by
   the removal; a split child inherits the parent's lane, whatever execution the planner chose, and the
   split records one example per published child.
+- the review of 2026-11-28 (§18): a fallback leaves no `models.json` in the task directory, a file an
+  older version left there neither steers the round nor is rewritten, and a retry does not archive
+  one.
 
 ### Gates and live checks
 
@@ -721,7 +726,6 @@ hold, and what the review removed was claims it could not carry.
 | # | What is still to build | Where the rule is written |
 |---|---|---|
 | P5 | An ordered effective dispatch chain: owner authorization stays valid without a fresh catalogue; an unauthorized tail does not refuse a safe head. | §5 |
-| P6 | Remove the per-task rotation position in `tasks/<id>/models.json`; every round already starts at the head. | §6.1 |
 | P7 | Remove the unreachable quota branch: the hint list, the classifier, `quotaBackoffMs` and `quotaPause`. | §6 |
 | P8 | The guard-refusal fact has one store: `.taskctl/guard-refusals.json`, not that record and the watch queue's memory. | §6 |
 | P9 | A pass whose every dispatch was a deferral does not count toward the scheduler's pass budget. | §6 |
@@ -736,8 +740,10 @@ P13 (SIGBREAK is subscribed on Windows; window close and `taskkill` stay on the 
 path), P14 (the render check is a cancellable, confirmed execution like a gate), P15 (the rework note
 keeps only its status line; the verdict is in `rework.md`), P16 (a lane flag without a terminal may
 only be `complex`, and the record carries the true source), P17 (`taskctl lanes` is gone; the example
-log is the only store), and P18 (a split child inherits the parent's lane and the split path records
-an example). The markers in §4.2, §6, §9, §11 and §12 are removed, and §13 carries the regressions.
+log is the only store), P18 (a split child inherits the parent's lane and the split path records an
+example), and P6 (the chain walk is the attempt's memory; no `models.json` is written, and one an
+older version left is ignored). The markers in §4.2, §6, §9, §11 and §12 are removed, and §13 carries
+the regressions.
 
 Two corrections this review settled by reading the tree, rather than by deciding anything:
 - §9's and §16's acceptance-gate paragraphs said the gate's cancellation was confirmed by its output

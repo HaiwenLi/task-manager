@@ -7,7 +7,7 @@ import { classifyDispatchFailure, matchesQuotaHint } from "../src/dispatch.js";
 import { latestNote } from "../src/handoff.js";
 import { journalTail } from "../src/journal.js";
 import { readModelWait } from "../src/model-wait.js";
-import { configChain, readModelRotation } from "../src/models.js";
+import { configChain, chainPosition, resetRotation, rotateModel, type ModelRotation } from "../src/models.js";
 import type { ReviewResult } from "../src/review.js";
 import { TaskStore } from "../src/task-store.js";
 import { runTask, type WorkerConfig, type WorkerEvent } from "../src/worker.js";
@@ -106,6 +106,32 @@ describe("model chain configuration", () => {
   });
 });
 
+describe("the chain walk in memory", () => {
+  it("advances, wraps only within the cycle budget, and resets to the head", () => {
+    const rotation: ModelRotation = {};
+    expect(rotateModel(rotation, "worker", ["a", "b"])).toEqual({ role: "worker", from: "a", to: "b" });
+    expect(rotation.worker).toEqual({ index: 1, model: "b" });
+    // At the tail with no wrap budget the chain is spent…
+    expect(rotateModel(rotation, "worker", ["a", "b"])).toBeNull();
+    // …and with one it wraps once and walks the chain again, then is spent.
+    expect(rotateModel(rotation, "worker", ["a", "b"], 1)).toEqual({ role: "worker", from: "b", to: "a" });
+    expect(rotation.cycles).toEqual({ worker: 1 });
+    expect(rotateModel(rotation, "worker", ["a", "b"], 1)).toEqual({ role: "worker", from: "a", to: "b" });
+    expect(rotateModel(rotation, "worker", ["a", "b"], 1)).toBeNull();
+    resetRotation(rotation, "worker");
+    expect(rotation.worker).toBeUndefined();
+    expect(rotation.cycles).toEqual({ worker: 0 });
+    expect(rotateModel(rotation, "worker", ["a", "b"])).toEqual({ role: "worker", from: "a", to: "b" });
+  });
+
+  it("re-anchors at the head when the recorded position names another model", () => {
+    expect(chainPosition(["w/one", "w/two"], undefined)).toBe(0);
+    expect(chainPosition(["w/one", "w/two"], { index: 1, model: "w/two" })).toBe(1);
+    // The chain was edited: index 1 holds w/two, but the position was chosen for w/one.
+    expect(chainPosition(["w/three", "w/two"], { index: 1, model: "w/one" })).toBe(0);
+  });
+});
+
 describe("quota classification", () => {
   it("reads a hint word as quota even for a slow, chatty turn", () => {
     expect(classifyDispatchFailure({
@@ -153,7 +179,6 @@ describe("dispatch on a quota refusal", () => {
     const task = await store.get("a");
     expect(task.retries).toBe(0);
     expect(task.status).toBe("done");
-    expect((await readModelRotation(tasks, "a")).worker).toMatchObject({ index: 2, model: "q/three" });
   });
 
   it("does not sleep after selecting a different healthy model", async () => {
@@ -256,10 +281,6 @@ describe("cyclic chain (chainCycles)", () => {
     expect(outcome).toBe("done");
     expect(first.seen).toEqual(["q/one", "q/two", "q/three", "q/one"]);
     expect((await store.get("a")).retries).toBe(0);
-    expect(await readModelRotation(tasks, "a")).toMatchObject({
-      worker: { index: 0, model: "q/one" },
-      cycles: { worker: 1 },
-    });
   });
 
   it("defers only after the whole cycle refused, retries untouched", async () => {

@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentAdapter, PromptResult } from "../src/adapters/types.js";
-import { modelChain, readModelRotation } from "../src/models.js";
+import { modelChain } from "../src/models.js";
+import { noteModelRefusal } from "../src/model-cooldown.js";
 import { journalTail } from "../src/journal.js";
 import { readModelWait } from "../src/model-wait.js";
 import { TaskStore } from "../src/task-store.js";
@@ -61,6 +62,8 @@ function config(overrides: Partial<WorkerConfig> = {}): WorkerConfig {
 }
 
 type Behaviour = PromptResult | "done";
+/** One behaviour, or a queue of them for successive asks of the same model. */
+type Script = Behaviour | Behaviour[];
 type Args = Parameters<AgentAdapter["prompt"]>[0];
 
 /** A passing reviewer answer; criteria ids are reported back verbatim. */
@@ -68,6 +71,11 @@ const PASS_VERDICT: Behaviour = {
   sessionId: "s-review",
   exitCode: 0,
   text: '{"verdict":"pass","criteria":[{"id":"C1","pass":true,"evidence":"ok"}],"defects":[],"summary":"ok"}',
+};
+const FAIL_VERDICT: Behaviour = {
+  sessionId: "s-review",
+  exitCode: 0,
+  text: '{"verdict":"fail","criteria":[{"id":"C1","pass":false,"evidence":"wrong"}],"externalChanges":[],"defects":["fix it"],"summary":"not good"}',
 };
 const rejected = (model: string): PromptResult => ({ sessionId: `s-${model}`, text: "", exitCode: 1, failure: "provider" });
 
@@ -77,7 +85,7 @@ const rejected = (model: string): PromptResult => ({ sessionId: `s-${model}`, te
  * and the point of these tests is which model was handed what.
  */
 function adapter(
-  tables: { turns: Record<string, Behaviour>; reviews?: Record<string, Behaviour> },
+  tables: { turns: Record<string, Script>; reviews?: Record<string, Script> },
   models: string[] = [],
   sessions: (string | undefined)[] = [],
 ): AgentAdapter {
@@ -86,8 +94,10 @@ function adapter(
     const review = args.title?.startsWith("review:") === true;
     models.push(`${review ? "review:" : ""}${model}`);
     if (!review) sessions.push(args.sessionId);
-    const behaviour = (review ? tables.reviews : tables.turns)?.[model];
-    if (behaviour === undefined) throw new Error(`unexpected ${review ? "review" : "turn"} model ${model}`);
+    const script = (review ? tables.reviews : tables.turns)?.[model];
+    if (script === undefined) throw new Error(`unexpected ${review ? "review" : "turn"} model ${model}`);
+    const behaviour = Array.isArray(script) ? script.shift() : script;
+    if (behaviour === undefined) throw new Error(`no answer left for ${review ? "review" : "turn"} model ${model}`);
     if (behaviour !== "done") return behaviour;
     // The real worker signals completion through `taskctl done`.
     await mkdir(join(tasks, "a"), { recursive: true });
@@ -142,7 +152,6 @@ describe("worker model fallback", () => {
     expect(models.filter((model) => !model.startsWith("review:"))).toEqual(["w/one", "w/two"]);
     expect(events.find((event) => event.type === "model-fallback")?.detail).toBe("worker: w/one -> w/two");
     expect((await store.get("a")).retries).toBe(0);
-    expect((await readModelRotation(tasks, "a")).worker).toEqual({ index: 1, model: "w/two" });
     expect((await journalTail(tasks, "a", 20)).join("\n")).toContain("model-fallback");
   });
 
@@ -173,7 +182,25 @@ describe("worker model fallback", () => {
     expect(outcome).toBe("open");
     expect(models).toEqual(["w/one", "w/two"]);
     expect((await store.get("a")).retries).toBe(0);
-    expect((await readModelRotation(tasks, "a")).worker).toEqual({ index: 1, model: "w/two" });
+  });
+
+  it("skips a fallback another task already proved unavailable, without dispatching it", async () => {
+    await seed();
+    // Another task's refusal left the middle of this task's chain cooling.
+    await noteModelRefusal(tasks, "w/two", { reason: "another task saw a 429", cooldownMs: 600_000 });
+    const models: string[] = [];
+    const events: WorkerEvent[] = [];
+    const agent = adapter({
+      turns: { "w/one": rejected("w/one"), "w/three": "done" },
+      reviews: { "w/three": PASS_VERDICT },
+    }, models);
+
+    expect(await run(agent, events, { modelFallbacks: ["w/two", "w/three"] })).toBe("done");
+    // w/two is never asked: the refusal is already known, so the walk moves on.
+    expect(models.filter((model) => !model.startsWith("review:"))).toEqual(["w/one", "w/three"]);
+    // The handover names the position the walk had reached (past the cooling
+    // w/two) and the model that took the turn.
+    expect(events.find((event) => event.type === "model-fallback")?.detail).toBe("worker: w/two -> w/three");
   });
 
   it("starts every round at the head of the chain", async () => {
@@ -181,7 +208,7 @@ describe("worker model fallback", () => {
     const models: string[] = [];
     const dead = { turns: { "w/one": rejected("w/one"), "w/two": rejected("w/two") } };
     // The first attempt spends the whole chain and defers.
-    // This test targets per-task rotation, not the newer board-level cooldown.
+    // The walk is the attempt's, so the second attempt starts at the head again.
     await run(adapter(dead, models), [], { modelFallbacks: ["w/two"], modelCooldownMs: 0 });
     await store.updateFields("a", { retries: 0 });
     await store.setStatus("a", "open");
@@ -246,9 +273,26 @@ describe("reviewer model fallback", () => {
     // would duplicate the side effects of a task that is not idempotent.
     expect(await run(agent, [], cfg)).toBe("done");
     expect((await store.get("a")).retries).toBe(0);
-    expect((await readModelRotation(tasks, "a")).reviewer).toEqual({ index: 1, model: "r/two" });
     expect(models.filter((model) => !model.startsWith("review:"))).toEqual(["w/one"]);
     expect(models.filter((model) => model.startsWith("review:"))).toEqual(["review:r/one", "review:r/two"]);
+  });
+
+  it("starts the next review round at the head of the chain", async () => {
+    await seed();
+    const models: string[] = [];
+    // Round 1: r/one is refused and r/two judges the work as failed. The rework
+    // round then reviews again — a new round, so it starts at r/one, not at the
+    // model the last round ended on.
+    const agent = adapter({
+      turns: { "w/one": "done" },
+      reviews: { "r/one": [rejected("r/one"), PASS_VERDICT], "r/two": FAIL_VERDICT },
+    }, models);
+
+    const outcome = await run(agent, [], { reviewerModel: "r/one", reviewerModelFallbacks: ["r/two"], retryLimit: 3, modelCooldownMs: 0 });
+    expect(outcome).toBe("done");
+    expect(models.filter((model) => model.startsWith("review:"))).toEqual([
+      "review:r/one", "review:r/two", "review:r/one",
+    ]);
   });
 
   it("defers the review without rerunning successful work when no reviewer model is left", async () => {
@@ -265,8 +309,38 @@ describe("reviewer model fallback", () => {
   });
 });
 
-describe("rotation is advisory", () => {
-  it("starts at the head when models.json is damaged", async () => {
+describe("the chain walk belongs to the attempt", () => {
+  it("writes no rotation file into the task directory", async () => {
+    await seed();
+    const models: string[] = [];
+    const agent = adapter({
+      turns: { "w/one": rejected("w/one"), "w/two": "done" },
+      reviews: { "w/two": PASS_VERDICT },
+    }, models);
+
+    expect(await run(agent, [], { modelFallbacks: ["w/two"] })).toBe("done");
+    // The walk is memory: a round is one attempt, and nothing about it outlives
+    // the attempt in the task directory (design §6.1, §18 P6).
+    expect(models.filter((model) => !model.startsWith("review:"))).toEqual(["w/one", "w/two"]);
+    expect(await readFile(join(tasks, "a", "models.json"), "utf8").catch(() => null)).toBeNull();
+  });
+
+  it("ignores a record an older version left, and does not rewrite it", async () => {
+    await seed();
+    await mkdir(join(tasks, "a"), { recursive: true });
+    // A position an older build persisted: it must neither steer this round nor
+    // be touched — the file is not the tool's any more.
+    const stale = JSON.stringify({ worker: { index: 1, model: "w/two" }, cycles: { worker: 1 } });
+    await writeFile(join(tasks, "a", "models.json"), stale, "utf8");
+    const models: string[] = [];
+    const agent = adapter({ turns: { "w/one": "done" }, reviews: { "w/one": PASS_VERDICT } }, models);
+
+    expect(await run(agent, [], { modelFallbacks: ["w/two"] })).toBe("done");
+    expect(models.filter((model) => !model.startsWith("review:"))).toEqual(["w/one"]);
+    expect(await readFile(join(tasks, "a", "models.json"), "utf8")).toBe(stale);
+  });
+
+  it("starts at the head when an older version left an unreadable record", async () => {
     await seed();
     await mkdir(join(tasks, "a"), { recursive: true });
     await writeFile(join(tasks, "a", "models.json"), "{ not json", "utf8");
@@ -277,10 +351,10 @@ describe("rotation is advisory", () => {
     expect(models.filter((model) => !model.startsWith("review:"))).toEqual(["w/one"]);
   });
 
-  it("treats an unreadable models.json as no rotation at all", async () => {
+  it("is not turned into an uncertain attempt by whatever sits at that path", async () => {
     await seed();
-    // A directory where the record should be: the read cannot succeed, and a
-    // cache file must never turn a working task into an uncertain attempt.
+    // A directory where an older version kept the record: nothing reads it, so
+    // it cannot fail a turn.
     await mkdir(join(tasks, "a", "models.json"), { recursive: true });
     const models: string[] = [];
     const agent = adapter({ turns: { "w/one": "done" }, reviews: { "w/one": PASS_VERDICT } }, models);
@@ -289,29 +363,13 @@ describe("rotation is advisory", () => {
     expect(models.filter((model) => !model.startsWith("review:"))).toEqual(["w/one"]);
   });
 
-  it("ends as a deferral instead of throwing when a rotation cannot be recorded", async () => {
-    await seed();
-    await mkdir(join(tasks, "a", "models.json"), { recursive: true });
-    const models: string[] = [];
-    const agent = adapter({
-      turns: { "w/one": rejected("w/one"), "w/two": rejected("w/two") },
-    }, models);
-
-    // The write fails (the path is a directory). The attempt must end as a
-    // deferral with a journal line, not as an exception out of a turn that had
-    // already settled.
-    expect(await run(agent, [], { modelFallbacks: ["w/two"] })).toBe("open");
-    expect((await journalTail(tasks, "a", 20)).join("\n")).toContain("model-fallback-failed");
-  });
-
   it("walks a chain changed between two rounds from its new head", async () => {
     await seed(null);
     const models: string[] = [];
-    // The first round is refused on both models and leaves the position on the second.
+    // The first round is refused on both models.
     await run(adapter({ turns: { "w/one": rejected("w/one"), "w/two": rejected("w/two") } }, models), [], { model: "w/one", modelFallbacks: ["w/two"], modelCooldownMs: 0 });
-    expect((await readModelRotation(tasks, "a")).worker).toEqual({ index: 1, model: "w/two" });
-    // Between the rounds the owner puts another model at the head. The recorded position still names
-    // w/two, and w/two is still the second model: only the reset brings the round to the new head.
+    // Between the rounds the owner puts another model at the head; the next
+    // attempt starts there rather than at the position the last one reached.
     const agent = adapter({ turns: { "w/three": "done" }, reviews: { "w/three": PASS_VERDICT } }, models);
 
     expect(await run(agent, [], { model: "w/three", modelFallbacks: ["w/two"], modelCooldownMs: 0 })).toBe("done");
@@ -325,6 +383,5 @@ describe("rotation is advisory", () => {
 
     expect(await run(agent, [], { modelFallbacks: ["w/two"] })).toBe("done");
     expect(models).toEqual(["(default)", "review:(default)"]);
-    expect((await readModelRotation(tasks, "a")).worker).toBeUndefined();
   });
 });

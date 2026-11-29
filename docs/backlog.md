@@ -97,7 +97,7 @@
 **模型降级链**
 - 只在 adapter 判定 `failure: "provider"`（429 / 配额 / 鉴权 / 5xx）时轮转；其它错误照旧计失败
 - 换模型即换会话：新模型不续用别的后端创建的会话，被拒的回合也不记进 `sessions`
-- 位置记在 `tasks/<id>/models.json`：读全量容错、写失败则不算换过（按普通重试计失败）
+- 链走到哪一步只记在这次 attempt 的内存里（2026-11-29 起）：不再写 `tasks/<id>/models.json`，旧版本留下的文件不读也不改；每一轮从链首开始
 - `reviewerModelFallbacks` 只在配了 `reviewerModel` 时生效；后者不设置时用的是后端默认模型，**不继承** `model`
 
 **外部漂移容忍（`tolerate`）**

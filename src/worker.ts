@@ -23,7 +23,7 @@ import { definitionDigest, readAttempt, readDefinitionSnapshot, readRuntime, wri
 import { REWORK_FILE, carriedRework, renderRwork, reworkPathOf, type ReworkFeedback } from "./rework.js";
 import { readSpec } from "./spec.js";
 import { appendJournal, journalTail } from "./journal.js";
-import { chainPosition, readModelRotation, resetRotation, rotateModel, reviewerChain as configuredReviewerChain, taskChain, type Handover, type ModelRole } from "./models.js";
+import { chainPosition, resetRotation, rotateModel, reviewerChain as configuredReviewerChain, taskChain, type Handover, type ModelRole, type ModelRotation } from "./models.js";
 import { checkModels, noteReported, renderVerdicts, reviewerModels, workerModels, type ModelVerdict } from "./budget.js";
 import { classifyDispatchFailure, quotaBackoffMs } from "./dispatch.js";
 import { failureFingerprint } from "./fingerprint.js";
@@ -278,6 +278,13 @@ type Run = {
   sweepSkipNoted: boolean;
   /** The run these attempts belong to: it counts a deferral's rounds and remembers every accepted turn. */
   run: RunContext;
+  /**
+   * Where each role stands on its chain, for this attempt only. A round is one
+   * pass over the chain and a round is one attempt, so the walk is memory: a
+   * new claim starts every role at the head, and nothing is written into the
+   * task directory (design §6.1).
+   */
+  rotation: ModelRotation;
   /** What each dependency produced; computed once per attempt (see `dependenciesOf`). */
   dependencies?: string | null;
   /** The context sections this attempt was given; read once per attempt (see `contextOf`). */
@@ -474,7 +481,7 @@ export async function runTask(
   const loss = new Promise<void>(resolve => { notifyLost = resolve; });
   const now = new Date().toISOString();
   const r: Run = { cfg, deps, task, owner, definition: definitionDigest(task), lost: false, notifyLost, loss, escalated: false, reviewOnly: options.reviewOnly === true, batch: options.batch, previousSettled: false, sweepSkipNoted: false, budgetUnavailableNoted: false, heartbeatWriteFailureNoted: false, rework: null,
-    run: cfg.run ?? processRun(),
+    run: cfg.run ?? processRun(), rotation: {},
     record: { attemptId: owner, backend: cfg.agent, workspace: cfg.workdir, startedAt: now, updatedAt: now, phase: "active", operation: "preparing", turnTimeoutMs: cfg.turnTimeoutMs ?? TURN_TIMEOUT_MS_DEFAULT } };
   let reservation: WorkspaceReservation | null = null;
   let releaseStop: (() => void) | undefined;
@@ -944,19 +951,18 @@ const workerChain = (r: Run): string[] => taskChain(r.cfg, r.task);
 const reviewerChain = (r: Run): string[] => configuredReviewerChain(r.cfg, r.task);
 
 /**
- * The model a role should use now, per the rotation recorded for this task.
+ * The model a role should use now, per this attempt's chain walk.
  *
- * The rotation is an index into the full chain, so it is resolved on the full
+ * The position is an index into the full chain, so it is resolved on the full
  * chain. The chain is then walked from that position: a cooling model is
  * skipped, the first dispatchable model after it is used, and only when nothing
  * from there to the end is dispatchable does the walk continue from the head.
- * Indexing the cooldown-filtered chain instead read a partially expired table
- * as a stale position and sent the task back to a model it had already been
- * refused on, carrying the session of the model that was still healthy.
+ * Skipping only after the position keeps a cooling model from sending the task
+ * back to one it was already refused on.
  */
 async function modelFor(r: Run, role: ModelRole): Promise<string | undefined> {
   const chain = role === "worker" ? workerChain(r) : reviewerChain(r);
-  const rotation = await readModelRotation(r.cfg.tasksDir, r.task.id);
+  const rotation = r.rotation;
   const explicitCycleProbe = (rotation.cycles?.[role] ?? 0) > 0;
   const available = new Set<string>();
   for (const model of chain) {
@@ -999,41 +1005,24 @@ async function producedModel(r: Run): Promise<string | undefined> {
  * budget on the one model that is provably unavailable. The chain is finite, so
  * this stays bounded; running out of models ends the round with a deferral.
  *
- * A handover that cannot be recorded is not a handover: the position is what
- * survives into the retry, and claiming success without it would send the next
- * turn straight back to the model that just refused. It reports `false`
- * instead, so the round ends with a deferral — never an exception out of a task
- * that had already settled its turn.
+ * The walk is this attempt's memory, so a handover that is reported has stuck:
+ * there is no write to fail. A candidate another task already proved
+ * unavailable is skipped without spawning a turn.
  */
 async function fallBack(r: Run, role: ModelRole, reason: string): Promise<boolean> {
   const chain = role === "worker" ? workerChain(r) : reviewerChain(r);
   let handover: Handover | null = null;
-  try {
-    const maxRotations = Math.max(1, chain.length * (1 + (r.cfg.chainCycles ?? 0)));
-    for (let step = 0; step < maxRotations; step++) {
-      const candidate = await owned(r, () => rotateModel(r.cfg.tasksDir, r.task.id, role, chain, reason, r.cfg.chainCycles ?? 0));
-      if (candidate === null) break;
-      const rotated = await readModelRotation(r.cfg.tasksDir, r.task.id);
-      const explicitCycleProbe = (rotated.cycles?.[role] ?? 0) > 0;
-      if (explicitCycleProbe || await modelCooldown(r.cfg.tasksDir, candidate.to) === null) {
-        handover = candidate;
-        break;
-      }
-      // Another task already proved this candidate unavailable. Rotation is
-      // advisory, so advance past it without spawning another provider turn.
+  const maxRotations = Math.max(1, chain.length * (1 + (r.cfg.chainCycles ?? 0)));
+  for (let step = 0; step < maxRotations; step++) {
+    const candidate = rotateModel(r.rotation, role, chain, r.cfg.chainCycles ?? 0);
+    if (candidate === null) break;
+    const explicitCycleProbe = (r.rotation.cycles?.[role] ?? 0) > 0;
+    if (explicitCycleProbe || await modelCooldown(r.cfg.tasksDir, candidate.to) === null) {
+      handover = candidate;
+      break;
     }
-  } catch (error) {
-    // A lost lease is not a rotation problem: let the run skip, and do not
-    // report a write failure for a task this controller no longer owns.
-    if (error instanceof OwnershipLostError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    await owned(r, () => appendJournal(r.cfg.tasksDir, r.task.id, {
-      stage: role === "worker" ? "worker" : "review",
-      event: "model-fallback-failed",
-      detail: `could not record the rotation: ${message}`,
-    })).catch(() => {});
-    emit(r, "model-fallback", `${role}: ${reason} (rotation not recorded: ${message})`);
-    return false;
+    // Another task already proved this candidate unavailable. Rotation is
+    // advisory, so advance past it without spawning another provider turn.
   }
   if (handover === null) return false;
   const detail = `${handover.from || "(default)"} -> ${handover.to}`;
@@ -1492,7 +1481,7 @@ async function loop(r: Run): Promise<"done" | "blocked" | "open" | "awaiting-hum
   let handovers = 0;
   let refusals: ModelRefusal[] = [];
   // Every round is one pass over the chain: it starts at the head, with a fresh wrap budget.
-  await resetRotation(r.cfg.tasksDir, r.task.id, "worker");
+  resetRotation(r.rotation, "worker");
   let restoreSession = true;
   // Dependencies are done before the claim and cannot change under it, so
   // their summary is read once for the whole attempt, not once per turn.
@@ -2098,7 +2087,7 @@ async function reviewStage(
   let handovers = 0;
   let refusals: ModelRefusal[] = [];
   // Every review round starts at the head of its chain, with a fresh wrap budget.
-  await resetRotation(r.cfg.tasksDir, id, "reviewer");
+  resetRotation(r.rotation, "reviewer");
   for (;;) {
     let reviewerModel: string | undefined;
     try {

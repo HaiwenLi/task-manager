@@ -119,11 +119,11 @@ export type RetryOutcome = { ok: true; archive: string } | { ok: false; reason: 
 
 /**
  * Files belonging to one attempt; archiving them clears the evidence trail for
- * a rerun. `models.json` is not evidence, but a manual retry is a fresh start:
- * the operator may have restored the quota that made the head model fail, and
- * the rotation costs nothing to rebuild (one rejected attempt).
+ * a rerun. The model chain's walk is not here because it is not written down at
+ * all (design §6.1): it is the attempt's memory, and a new attempt starts every
+ * role at the head.
  */
-const ATTEMPT_EVIDENCE = ["attempt.json", "acceptance.json", "review.json", "models.json", "review-pending.json"] as const;
+const ATTEMPT_EVIDENCE = ["attempt.json", "acceptance.json", "review.json", "review-pending.json"] as const;
 
 /**
  * Reopen a blocked task whose previous attempt is settled and unreferenced.

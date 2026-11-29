@@ -1,8 +1,3 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { renameWithRetry } from "./replace.js";
-import { join } from "node:path";
-
 /**
  * Model fallback chains.
  *
@@ -11,22 +6,18 @@ import { join } from "node:path";
  * `retryLimit` is the one failure mode a single-model setup cannot escape, so
  * each role may declare a chain of alternatives after its primary model.
  *
- * The rotation lives in `tasks/<id>/models.json` rather than `attempt.json`, so
- * that it is shared by every turn of one round, the worker's and the reviewer's
- * alike. It does not outlive the round: every round starts again at the head of
- * the chain (`resetRotation`), and inside a round it says how far the walk has
- * got.
+ * Where the chain stands belongs to the attempt, not to the task directory.
+ * A round is one pass over the chain, and a round is one attempt: the position
+ * and the wrap count live in the attempt's memory (`ModelRotation` on the
+ * worker's `Run`) and die with it. Nothing is written down. A position that
+ * outlived its round was only ever read back to be reset, so removing the file
+ * (`tasks/<id>/models.json`) removes dead weight and one more thing that could
+ * be damaged; a file an older version left there is ignored.
  *
- * It is advisory state, not evidence, and that shapes both halves of the I/O:
- *
- * - reads are total. A missing, unreadable, truncated or nonsensical file means
- *   "start at the head". Losing the position costs one rejected attempt; letting
- *   the error escape would push a settled turn into `uncertain`, leak the
- *   workspace reservation, and abort the whole queue over a cache file.
- * - a position records *which model it chose*, not just an index. If someone
- *   changes the primary model in `taskctl.json`, an old index would silently
- *   select a fallback that no longer means what it did; re-anchoring on mismatch
- *   puts the new primary back in front.
+ * A position records *which model it chose*, not just an index. The chain can be
+ * edited between attempts, and an old index would silently select a fallback
+ * that no longer means what it did; `chainPosition` re-anchors on mismatch, so
+ * an edited head is tried first.
  */
 export type ModelRole = "worker" | "reviewer";
 
@@ -41,12 +32,8 @@ export type ModelRotation = {
   worker?: RotationEntry;
   reviewer?: RotationEntry;
   cycles?: Partial<Record<ModelRole, number>>;
-  reason?: string;
-  updatedAt?: string;
 };
 export type Handover = { role: ModelRole; from: string; to: string };
-
-const FILE = "models.json";
 
 /**
  * Primary first, then the declared fallbacks; blanks and repeats are dropped.
@@ -131,53 +118,6 @@ export function chainPosition(chain: readonly string[], entry: RotationEntry | u
   return chain[entry.index] === entry.model ? entry.index : 0;
 }
 
-function entry(value: unknown): RotationEntry | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const record = value as Record<string, unknown>;
-  const index = record.index;
-  if (typeof index !== "number" || !Number.isInteger(index) || index < 0) return undefined;
-  if (typeof record.model !== "string" || record.model.length === 0) return undefined;
-  return { index, model: record.model };
-}
-
-export async function readModelRotation(tasksDir: string, id: string): Promise<ModelRotation> {
-  let raw: string;
-  try {
-    raw = await readFile(join(tasksDir, id, FILE), "utf8");
-  } catch {
-    return {};
-  }
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
-    if (typeof parsed !== "object" || parsed === null) return {};
-    return {
-      worker: entry(parsed.worker),
-      reviewer: entry(parsed.reviewer),
-      ...(typeof parsed.cycles === "object" && parsed.cycles !== null
-        ? {
-            cycles: {
-              ...(typeof (parsed.cycles as Record<string, unknown>).worker === "number" ? { worker: (parsed.cycles as Record<string, number>).worker } : {}),
-              ...(typeof (parsed.cycles as Record<string, unknown>).reviewer === "number" ? { reviewer: (parsed.cycles as Record<string, number>).reviewer } : {}),
-            },
-          }
-        : {}),
-      ...(typeof parsed.reason === "string" ? { reason: parsed.reason } : {}),
-      ...(typeof parsed.updatedAt === "string" ? { updatedAt: parsed.updatedAt } : {}),
-    };
-  } catch {
-    return {};
-  }
-}
-
-export async function writeModelRotation(tasksDir: string, id: string, rotation: ModelRotation): Promise<void> {
-  const dir = join(tasksDir, id);
-  await mkdir(dir, { recursive: true });
-  const file = join(dir, FILE);
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  await writeFile(tmp, JSON.stringify(rotation, null, 2), "utf8");
-  await renameWithRetry(tmp, file);
-}
-
 /**
  * Advance one role to the next model in its chain, or report that the chain is
  * spent.
@@ -188,63 +128,35 @@ export async function writeModelRotation(tasksDir: string, id: string, rotation:
  * Only then is the round over: the caller ends it with a deferral
  * (`refusedRound` in `./worker.js`) instead of spending a retry.
  *
- * A failed write throws: the caller contains it (see `fallBack` in the worker),
- * because a rotation that cannot be recorded must not be reported as progress.
- * Writing is how the position survives the retry, so an unrecorded handover
- * would send the next turn back to the model that just refused.
+ * The rotation is the attempt's, and this advances it in place: there is no
+ * write that could fail, so a handover that is reported has stuck.
  */
-export async function rotateModel(
-  tasksDir: string,
-  id: string,
+export function rotateModel(
+  rotation: ModelRotation,
   role: ModelRole,
   chain: readonly string[],
-  reason: string,
   maxCycles = 0,
-  now: Date = new Date(),
-): Promise<Handover | null> {
-  const current = await readModelRotation(tasksDir, id);
-  const index = chainPosition(chain, current[role]);
+): Handover | null {
+  const index = chainPosition(chain, rotation[role]);
   const next = index + 1;
-  const cycles = current.cycles?.[role] ?? 0;
+  const cycles = rotation.cycles?.[role] ?? 0;
   if (next >= chain.length) {
     if (chain.length === 0 || cycles >= maxCycles) return null;
     const to = chain[0]!;
-    await writeModelRotation(tasksDir, id, {
-      ...current,
-      [role]: { index: 0, model: to },
-      cycles: { ...current.cycles, [role]: cycles + 1 },
-      reason,
-      updatedAt: now.toISOString(),
-    });
+    rotation[role] = { index: 0, model: to };
+    rotation.cycles = { ...rotation.cycles, [role]: cycles + 1 };
     return { role, from: chain[index]!, to };
   }
   const to = chain[next]!;
-  await writeModelRotation(tasksDir, id, {
-    ...current,
-    [role]: { index: next, model: to },
-    cycles: current.cycles,
-    reason,
-    updatedAt: now.toISOString(),
-  });
+  rotation[role] = { index: next, model: to };
   return { role, from: chain[index]!, to };
 }
 
 /**
  * Put a role back at the head of its chain with a fresh wrap budget: every
- * round is one pass over the chain, from its head. Advisory, like the rotation
- * itself.
+ * round is one pass over the chain, from its head.
  */
-export async function resetRotation(tasksDir: string, id: string, role: ModelRole): Promise<void> {
-  try {
-    const current = await readModelRotation(tasksDir, id);
-    if (current[role] === undefined && (current.cycles?.[role] ?? 0) === 0) return;
-    await writeModelRotation(tasksDir, id, {
-      ...current,
-      [role]: undefined,
-      cycles: { ...current.cycles, [role]: 0 },
-    });
-  } catch {
-    // Advisory state only: a reset that cannot be read or written costs at
-    // most one rejected dispatch, never a task.
-  }
+export function resetRotation(rotation: ModelRotation, role: ModelRole): void {
+  rotation[role] = undefined;
+  if (rotation.cycles !== undefined) rotation.cycles[role] = 0;
 }
