@@ -219,7 +219,7 @@ taskctl spec --task <id>    看稿
 taskctl split --task <id> [--apply]   把 draft 的复杂任务拆成子任务并整合；加 --apply 才发布
 taskctl answer --task <id> --file <answers.md>   回答 questions.md（needs-information 时）
 taskctl models --config taskctl.json   开跑之前看预算护栏的判定：逐条列出，有模型被拒就退出码 1（实际派发只走放行的条目，见上）
-taskctl workspace list   跨进程工作区预留（`%TEMP%\opencode\taskctl-workspaces`）里有什么：路径、attempt、marker 是否还在
+taskctl workspace list   跨进程工作区预留（用户临时目录下的 `opencode/taskctl-workspaces`）里有什么：路径、attempt、marker 是否还在
 taskctl workspace prune --yes   只清掉「marker 已不在」的泄漏记录；marker 还在的一律留着（那是 reconcile / retry 的事），不加 --yes 不执行
 taskctl approve --task <id> 签字 → open
 taskctl run                 并发执行 → 验收命令 → 独立复核 → done / 返工 / 等放行
