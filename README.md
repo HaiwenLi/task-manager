@@ -612,16 +612,27 @@ E2E 前置：本机 opencode 已安装并登录；Windows 下测试会自动解�
 Phase 2 的有界真实验证（两任务批次共用一个 session、逐任务 usage、watch 发现运行期间新增的任务并经 `stop` 收尾、`watch --resume` 重启；共 3 个 worker 回合，可用 `-Model` 指定模型）：
 
 ```powershell
-.\scripts\live-phase2.ps1           # 只准备环境并校验注册，不调模型
-.\scripts\live-phase2.ps1 -Live     # 15 项断言，通过时打印 LIVE PHASE 2 PASS
+.\scripts\live-phase2.ps1           # 准备环境并跑 11 项零派发检查（含探针模型，不花真实额度）
+.\scripts\live-phase2.ps1 -Live     # 15 项 Live 断言，通过时打印 LIVE PHASE 2 PASS
 ```
 
 ```powershell
 .\scripts\live-stop.ps1           # 只准备环境、校验注册，并在真实进程上走一遍 stop --now 与 watch 的拒绝；不调模型
-.\scripts\live-stop.ps1 -Live     # 17 项断言：护栏放行、stop --now 打断回合、打断验收命令、重跑与 --resume；通过时打印 LIVE STOP PASS
+.\scripts\live-stop.ps1 -Live     # 28 项断言：护栏放行、stop --now 打断回合、打断验收命令、重跑与 --resume；通过时打印 LIVE STOP PASS
 ```
 
-它会消耗约 4 个 worker 回合。控制器一侧的 Ctrl-C 已于 2026-11-27 经控制台自己的 Ctrl-C 事件实测，结果见上文「taskctl watch / stop」的退出码段落与「排障」；没有实测的是真人在可见窗口里按键，步骤见 `docs/superpowers/plans/2026-11-25-stop-now.md` 的 Task 12。
+它会消耗约 6 个 worker 回合。控制器一侧的 Ctrl-C 已于 2026-11-27 经控制台自己的 Ctrl-C 事件实测，结果见上文「taskctl watch / stop」的退出码段落与「排障」；没有实测的是真人在可见窗口里按键，步骤见 `docs/superpowers/plans/2026-11-25-stop-now.md` 的 Task 12。
+
+Phase 3 与信号（真实信号投递到自己的控制台，2026-11-30）：
+
+```powershell
+.\scripts\live-ctrl-break.ps1           # 只跑 A 段：投 Ctrl-Break/Ctrl-C 给空看板的 watch（不调模型）
+.\scripts\live-ctrl-break.ps1 -Live     # A 段 3 项 + B 段 5 项：回合中途真 Ctrl-Break，取消确认与收尾
+.\scripts\live-phase3.ps1               # 只准备看板（P4 双任务 + P18 父任务），不调模型
+.\scripts\live-phase3.ps1 -Live         # 9 项断言：P4 model-deferred 时序与 P18 真 split --apply
+```
+
+B 段的投递手法与 tsx 包装进程的陷阱（SIGBREAK 无监听即死）记录在 `docs/superpowers/plans/2026-11-29-live-coverage.md`。
 
 ## 凭据与隐私
 
@@ -629,7 +640,8 @@ Phase 2 的有界真实验证（两任务批次共用一个 session、逐任务 
 - 示例使用相对路径；机器专属可执行文件路径仅保存在本地，不提交到 Git。
 - `.env`、密钥文件、私人记忆和实际任务运行数据默认忽略；`tasks/example.md` 是公开示例，不含真实任务记录。
 - `attempt.json`、`acceptance.json`、交接笔记和模型输出可能含任务内容、运行路径或敏感数据；提交附件或共享日志前另行检查。`.gitignore` 不会清除已经提交的历史。
-- 2026-11-24 做过有界 Live 验证（`scripts/smoke.ps1 -Live` 与 `scripts/live-phase2.ps1 -Live`）：真实后端上的领取、验收、复核、跨任务 session 复用、usage、watch 发现与 `stop`/`--resume` 均已跑通。真实后端的取消与中断恢复已于 2026-11-27 在 opencode v2.4.2 上验证（走 [ADR-0007](docs/adr/0007-fenced-execution-and-evidence.md) 的路径：控制器取消自己仍握着句柄的子进程树）：`scripts/live-stop.ps1 -Live` 在编码套餐的 flash 模型上 **LIVE STOP PASS（17 项）**（四个 worker 回合）——`stop --now` 打断回合和验收命令，服务确认被切断的会话已 idle，任务回到 `open`、`retries` 不动，`watch` 退出 0，重跑用新会话，没有进程残留。控制台里按 Ctrl-C 的实测同日记录在上文「taskctl watch / stop」的退出码段落与「排障」。其余结论仍以离线测试为据。2026-11-26 在 opencode 2.4.2 上用编码套餐的模型验证了模型拒绝这条线（真实拒绝、整体故障停止与退出码 3、改好配置后不靠 `retry` 恢复、被拒的复核自己恢复）；同一天 `scripts/smoke.ps1 -Live` 因后端默认模型不可用而失败（脚本不指定模型），`scripts/live-phase2.ps1 -Live` 还没有在 2.4.2 上重跑。
+
+Live 验证的累计记录：2026-11-24 跑通 `smoke.ps1 -Live` 与 `live-phase2.ps1 -Live`（领取、验收、复核、跨任务 session 复用、usage、watch 发现与 `stop`/`--resume`）。2026-11-27 在 opencode v2.4.2 上验证取消与中断恢复（[ADR-0007](docs/adr/0007-fenced-execution-and-evidence.md) 的路径）：`live-stop.ps1 -Live` PASS。2026-11-26 验证模型拒绝链路（真实拒绝、整体故障停止与退出码 3、改配置恢复、被拒复核自恢复）；同日 `smoke.ps1 -Live` 因后端默认模型不可用失败（脚本不指定模型）。2026-11-30 补齐 P4/P13/P18 的 Live 覆盖（`live-phase3.ps1 -Live`、`live-ctrl-break.ps1 -Live`），18 个设计点中仅 P7（真实配额拒绝）仍等真实事件；覆盖明细见 `docs/superpowers/plans/2026-11-29-live-coverage.md`。
 
 ## 设计文档
 

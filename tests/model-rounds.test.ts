@@ -126,6 +126,23 @@ describe("a fully refused round", () => {
     expect(await readModelWait(tasks, "a")).toMatchObject({ stage: "worker", chain: CHAIN });
   });
 
+  it("a record from a chain the owner replaced anchors nothing: the count restarts at the declared chain", async () => {
+    // Left by a chain the board no longer declares — e.g. a retry that
+    // unblocked the task without deleting its record. Inheriting those
+    // rounds would exhaust the count at once and park the task as its own
+    // problem on a chain that never refused it.
+    await writeModelWait(tasks, "a", {
+      runId: "an-older-run", stage: "worker", rounds: 3, firstRefusedAt: "2026-11-30T00:00:00.000Z",
+      refusals: [{ model: "x/old", at: "2026-11-30T00:00:00.000Z", reason: "Error: 503 on x/old", source: "turn" }],
+      chain: ["x/old"], nextAt: "2026-11-30T00:00:01.000Z", updatedAt: "2026-11-30T00:00:00.000Z",
+    });
+    const { adapter } = allRefuse();
+
+    expect(await run(adapter, [])).toBe("open");
+
+    expect(await readModelWait(tasks, "a")).toMatchObject({ stage: "worker", rounds: 1, chain: CHAIN });
+  });
+
   it("spends no retry on a refusal that came after the turn had done work", async () => {
     const { adapter, seen } = backend({ "q/one": { sessionId: "s", exitCode: 1, text: "model overloaded", failure: "provider", tokens: 5_000 } });
 
@@ -652,5 +669,33 @@ describe("a refused review", () => {
     expect(code).toBe(1);
     expect(lines).toEqual([`review-only recovery is held by a model window until ${nextAt}; ask again then`]);
     expect(seen).toEqual([]); // no claim, no session
+  });
+
+  it("a retry --review-only under a replaced chain drops the stale record, even when the recovery is then refused", async () => {
+    // Deferred on the old reviewer chain and blocked; the owner has since
+    // replaced the reviewer chain. README「改链即失效」: the recovery deletes
+    // the record, so the old window and its rounds cannot resurrect if the
+    // old chain is ever restored. The drift refusal keeps this honest: that
+    // path writes no new record, so only the deletion can account for the
+    // record being gone.
+    expect(await run(refused().adapter, [], REVIEW, { review: undefined })).toBe("open");
+    await store.setStatus("a", "blocked");
+    expect((await readModelWait(tasks, "a"))?.chain).toEqual(["r/one", "r/two"]);
+    await writeFile(join(work, "changed-after-the-work.txt"), "drift", "utf8");
+    const replacedChain = { modelChain: ["w/one"], reviewerModel: "r/new", reviewerModelFallbacks: ["r/fresh"] };
+    const { adapter, seen } = backend({ turns: { "w/one": "done" }, reviews: { "r/new": PASS } });
+    const configPath = join(root, "taskctl.json");
+    await writeFile(configPath, JSON.stringify({ tasksDir: tasks, workdir: work, ...replacedChain }), "utf8");
+    const lines: string[] = [];
+
+    const code = await runCli(["retry", "--task", "a", "--review-only", "--config", configPath], { adapter, log: (line) => { lines.push(line); }, err: (line) => { lines.push(line); } });
+
+    // Refused at the digest gate, no reviewer session — and the stale record
+    // of the replaced chain is gone: restoring that chain later cannot bring
+    // its window and rounds back.
+    expect(code).toBe(1);
+    expect(seen).toEqual([]);
+    expect(lines.join("\n")).toContain("review-only recovery refused");
+    expect(await readModelWait(tasks, "a")).toBeNull();
   });
 });

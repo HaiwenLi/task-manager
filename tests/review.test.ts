@@ -65,6 +65,33 @@ describe("parseVerdict", () => {
     );
     expect(r.verdict).toBe("fail");
   });
+
+  it("a passing criterion without evidence degrades the verdict to unclear", () => {
+    const r = parseVerdict(
+      `{"verdict":"pass","criteria":[{"id":"C1","pass":true,"evidence":""},{"id":"C2","pass":true,"evidence":"ok"}],"defects":[],"summary":"ok"}`,
+      criteria,
+    );
+    // The prompt's rule 9: what convinced the reviewer must be written down. A
+    // pass on faith — no evidence quoted — is not accepted as a pass.
+    expect(r.verdict).toBe("unclear");
+    expect(r.criteria.find((c) => c.id === "C1")?.pass).toBe(true);
+  });
+
+  it("whitespace-only evidence on a passing criterion is no evidence", () => {
+    const r = parseVerdict(
+      `{"verdict":"pass","criteria":[{"id":"C1","pass":true,"evidence":"   "},{"id":"C2","pass":true,"evidence":"ok"}],"defects":[],"summary":"ok"}`,
+      criteria,
+    );
+    expect(r.verdict).toBe("unclear");
+  });
+
+  it("a failed criterion without evidence keeps its verdict: the criterion itself is the instruction", () => {
+    const r = parseVerdict(
+      `{"verdict":"fail","criteria":[{"id":"C1","pass":false,"evidence":""},{"id":"C2","pass":true,"evidence":"ok"}],"defects":[],"summary":"C1 未达"}`,
+      criteria,
+    );
+    expect(r.verdict).toBe("fail");
+  });
 });
 
 describe("buildReviewPrompt", () => {

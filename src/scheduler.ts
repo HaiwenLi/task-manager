@@ -1,33 +1,14 @@
-import { stat } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { MAX_REVIEW_ROUNDS_DEFAULT, runTask, settleExhausted, type WorkerConfig, type WorkerDeps } from "./worker.js";
 import { formatDuration, modelRoundsOf, processRun, refreshModelWaits, type ModelWaitHold } from "./model-wait.js";
 import { pruneGuardRefusals } from "./guard-refusals.js";
+import { ownedRange, rangesOverlap, type OwnedRange } from "./workspace.js";
 import type { Task } from "./task-file.js";
 import { draftAncestor } from "./eligibility.js";
 
 /** Where a task runs: its own `workdir` under the configured one, or the configured one. */
 export function taskWorkdir(base: string, task: Task): string {
   return task.workdir === undefined ? base : resolve(base, task.workdir);
-}
-
-/**
- * The resource a workdir belongs to. Workspace reservation already treats a git
- * repository as one resource (its common dir is reserved), so the scheduler must
- * agree: two sibling task directories in one repo queue instead of colliding.
- */
-export async function resourceKey(cwd: string): Promise<string> {
-  let current = resolve(cwd);
-  for (;;) {
-    try {
-      await stat(join(current, ".git"));
-      return current;
-    } catch {
-      const parent = dirname(current);
-      if (parent === current) return resolve(cwd);
-      current = parent;
-    }
-  }
 }
 
 /**
@@ -178,7 +159,12 @@ export async function runScheduler(
     const eligible = ready(snapshot, doneIds).filter((task) => !refused.has(task.id) && !stoppedHere.has(task.id));
     const holds = await holdsOf(eligible.map((task) => task.id));
     const pending = new Map(eligible.filter((task) => !holds.has(task.id)).map((task) => [task.id, task]));
-    const busy = new Set<string>();
+    // One in-flight task per owned path range, keyed by task id for release.
+    // The range is the reservation layer's own computation (`ownedRange`), so
+    // the pre-flight and the reservation can never disagree: linked worktrees,
+    // case-aliased paths and non-git parent/child ranges queue here exactly
+    // as the registry would refuse them there.
+    const busy = new Map<string, OwnedRange>();
     const inflight = new Map<string, Promise<void>>();
     let ranThisPass = 0;
     const deferred: string[] = [];
@@ -192,10 +178,13 @@ export async function runScheduler(
         // nothing held the poll is read.
         if (inflight.size >= limit || spent || (deps.stop !== undefined && (deps.stop.isRequested() || await deps.stop.check()))) return;
         const workdir = taskWorkdir(cfg.workdir, task);
-        const key = await resourceKey(workdir);
-        if (busy.has(key)) continue;
+        // A range that cannot be read (git metadata failure) is dispatched
+        // anyway: the reservation decides, and its error is that task's
+        // controller error, not the whole pass's.
+        const range = await ownedRange(workdir).catch(() => null);
+        if (range !== null && [...busy.values()].some((held) => rangesOverlap(held, range))) continue;
         pending.delete(id);
-        busy.add(key);
+        if (range !== null) busy.set(id, range);
         const run = (async () => {
           try {
             const outcome = await runOne({ ...cfg, workdir }, deps, task, `worker-${process.pid}-${id}`);
@@ -218,7 +207,7 @@ export async function runScheduler(
               if (!spent && (await holdsOf([id])).get(id)?.kind === "exhausted") spent = true;
             }
           } finally {
-            busy.delete(key);
+            busy.delete(id);
             inflight.delete(id);
           }
         })();

@@ -6,7 +6,7 @@
 
 更新方式：每跑完一批真实任务，把新发现的问题加进来、把已经不再需要的划掉。**不做**不等于**忘了**，也不需要为了列表变短而做。
 
-最后更新：2026-11-30（`main@6796ccd` 之后；§3「README 复核章节同步」当日落地划线；下一步方向定为**用真实项目验证**——§0/§1.1/§2 的触发数据从真实任务里来，不预先加机制）
+最后更新：2026-11-30（`main@e561d958` 之后第二轮；当日落地 Gemini review 回应：7 项修复带测试钉、3 项证伪、F13 拆分挂账见 §3；§3「README 复核章节同步」划线；§4 reviewerModel 继承描述更正；下一步方向仍为**用真实项目验证**）
 
 ---
 
@@ -90,6 +90,7 @@
 | `reviewerModel` 与 `model` 强制不同 provider | 0.2 天 | 只写进文档，没强制。同 provider 的"独立复核"独立性存疑，但强制会让人用 `--allow-same-provider` 绕过，不如讲清楚 |
 | 恢复面的 ADR | 0.3 天 | `reconcile` / `retry` 的语义（什么能自动恢复、什么必须人工）还没进 `docs/adr/`，目前只在 README 和代码注释里 |
 | `tolerate` 的 CLI 入口 | 0.2 天 | 现在只能改 frontmatter，和 worker 同一条通道——已被定义检查兜住（执行期改定义 → 验收作废），但人工操作也不方便 |
+| 拆分 `worker.ts` / `cli.ts` | 2-3 天 | 两文件各 2400+ 行，2026-11-30 Gemini review 的多个真实漏洞都是"同一安全不变量散落多处、加功能时漏改一两条分支"（render 门禁漏 task 级 stop、park 漏包锁、refusedRound 漏比链）。当同一类不变量**再**漏一处时，按职责拆 worker-review / worker-render / worker-outage 并统一门禁包装器 |
 | ~~README 的复核章节与提示词同步~~ | ~~0.1 天~~ | **2026-11-30 已做**（`6796ccd`）：README「复核流水线」与 `buildReviewPrompt` 对齐——压力测试立场、证据强制（逐条判据必须引具体产物行/文件）、严重级前缀（🔴/🟡/🟢）、先复述再做结论 |
 
 ## 4. 已交付功能里的已知边界（别当成 bug 报）
@@ -98,7 +99,7 @@
 - 只在 adapter 判定 `failure: "provider"`（429 / 配额 / 鉴权 / 5xx）时轮转；其它错误照旧计失败
 - 换模型即换会话：新模型不续用别的后端创建的会话，被拒的回合也不记进 `sessions`
 - 链走到哪一步只记在这次 attempt 的内存里（2026-11-29 起）：不再写 `tasks/<id>/models.json`，旧版本留下的文件不读也不改；每一轮从链首开始
-- `reviewerModelFallbacks` 只在配了 `reviewerModel` 时生效；后者不设置时用的是后端默认模型，**不继承** `model`
+- `reviewerModelFallbacks` 只在配了 `reviewerModel` 时生效；后者不设置时复核链**沿用 worker 链**（`reviewerChain` 回落 `taskChain`，src/models.ts:106-107；2026-11-30 核实更正——旧文本写"后端默认模型、不继承"，与现状相反）
 
 **外部漂移容忍（`tolerate`）**
 - 词表只有四种：`external_cell_change` / `new_column` / `deleted_row` / `extra_file`，写错直接报错

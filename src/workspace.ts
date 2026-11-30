@@ -40,6 +40,40 @@ function within(root: string, path: string): boolean {
   return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
 }
 
+/** The canonical path range one execution owns: the realpath'd workspace, plus the Git common directory when it has one. */
+export type OwnedRange = { cwd: string; gitCommonDir: string | null };
+
+/**
+ * Do two owned path ranges overlap, in either direction? The one comparison
+ * `reserveWorkspace`, `reservationsFor`, and the scheduler's pre-flight all
+ * answer from: same canonicalization (realpath + case folding), same
+ * common-dir pairing, same nesting rule. Before this existed as one shared
+ * predicate, the scheduler guessed a `.git`-walking key of its own, and two
+ * linked worktrees or a case-aliased path slipped past it into a hard block.
+ */
+export function rangesOverlap(a: OwnedRange, b: OwnedRange): boolean {
+  const as = a.gitCommonDir === null ? [a.cwd] : [a.cwd, a.gitCommonDir];
+  const bs = b.gitCommonDir === null ? [b.cwd] : [b.cwd, b.gitCommonDir];
+  return as.some((x) => bs.some((y) => within(x, y) || within(y, x)));
+}
+
+/**
+ * Read-only: the range an execution of `cwd` would own, canonicalized exactly
+ * as `reserveWorkspace` canonicalizes it. An absent path has no alias to
+ * collapse and no metadata to read: the resolved path alone is the range. A
+ * Git failure propagates — the boundary is unknown, and the caller must not
+ * guess "no overlap" from a failed read.
+ */
+export async function ownedRange(cwd: string): Promise<OwnedRange> {
+  let canonical: string;
+  try {
+    canonical = await realpath(cwd);
+  } catch {
+    return { cwd: resolve(cwd), gitCommonDir: null };
+  }
+  return { cwd: canonical, gitCommonDir: await gitCommonDir(canonical) };
+}
+
 /** How long a caller waits for the registry mutex before giving up. */
 const REGISTRY_MUTEX_WAIT_MS = 5_000;
 
@@ -181,11 +215,7 @@ export async function reserveWorkspace(
     const records = await readRegistry(registryDir);
     // Repository metadata is itself a path range: a reservation acquired before
     // git init must exclude later worktrees sharing metadata under that path.
-    const requested = common === null ? [canonical] : [canonical, common];
-    if (records.some((other) => {
-      const held = other.gitCommonDir === null ? [other.cwd] : [other.cwd, other.gitCommonDir];
-      return requested.some(a => held.some(b => within(a, b) || within(b, a)));
-    })) return null;
+    if (records.some((other) => rangesOverlap(record, other))) return null;
     await writeRegistry(registryDir, [...records, record]);
     const lock = join(canonical, LOCK_NAME);
     const marker = join(lock, `${record.token}.json`);
@@ -271,7 +301,7 @@ export async function reservationsFor(
   } catch {
     common = null;
   }
-  const requested = common === null ? [canonical] : [canonical, common];
+  const requested: OwnedRange = { cwd: canonical, gitCommonDir: common };
   let records: ReservationRecord[] = [];
   try {
     records = await readRegistry(registryDir);
@@ -280,10 +310,7 @@ export async function reservationsFor(
     // caller must not conclude "free" from unreadable ownership state.
     if (code(error) !== "ENOENT") throw error;
   }
-  return records.filter((record) => {
-    const held = record.gitCommonDir === null ? [record.cwd] : [record.cwd, record.gitCommonDir];
-    return requested.some((a) => held.some((b) => within(a, b) || within(b, a)));
-  });
+  return records.filter((record) => rangesOverlap(requested, record));
 }
 
 /** One reservation as an operator sees it: the record, plus the two local facts that say whether anyone still owns it. */

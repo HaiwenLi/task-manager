@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -213,4 +213,58 @@ it("a stop after the render check returned judges nothing: no retry is spent on 
   expect(await readAttempt(tasks, "a")).toMatchObject({ phase: "settled", operation: "render check", reason: "stopped by operator" });
   expect((await readJournal(tasks, "a")).map((line) => line.event)).not.toContain("rework");
   expect(await latestNote(tasks, "a")).toBeNull();
+}, 10_000);
+
+it("a task-level stop after the render check returned judges nothing either: no retry is spent on the verdict", async () => {
+  const task = buildTaskFile({ id: "a", status: "open", verify: "render", renderTargets: ["index.html"], criteria: ["C1 page works"], execution: "continuous", complexity: "simple" });
+  await writeFile(join(tasks, "a.md"), serializeTaskFile(task), "utf8");
+  vi.mocked(checkRender).mockResolvedValue({ ok: false, browser: "fake", at: new Date().toISOString(),
+    views: [{ target: join(work, "index.html"), viewport: "1440x900", ok: false, problems: ["blank"], screenshot: "shot.png", measurements: { scrollWidth: 100, clientWidth: 100, textLength: 0, images: 0, brokenImages: 0 } }] });
+  const store = new TaskStore(tasks);
+  const cfg: WorkerConfig = { tasksDir: tasks, workdir: work, agent: "fixture", contextThreshold: 0.8, retryLimit: 1, lockTtlMs: 5_000, heartbeatMs: 50 };
+  // The board is quiet; only this task was told to stop. The render gate used
+  // to look at the board alone, so a task-level stop in the judgement window
+  // was judged anyway — spent a retry and settled as a failure.
+  const board = manualStopNow();
+  const taskStop = manualStopNow();
+  const stop = { ...board, task: async () => ({ ...taskStop, close: async () => {} }) };
+  stopWhenRenderRecorded = () => taskStop.trigger("file");
+  const outcome = runTask(cfg, {
+    store, stop,
+    adapter: { prompt: async (args) => { await markDoneTask(args.text, tasks); return { sessionId: "s", exitCode: 0, text: "done" }; }, contextUsage: async () => 0, contextLimit: async () => 100 },
+  }, await store.get("a"), "w1");
+  expect(await outcome).toBe("stopped");
+  expect(await store.get("a")).toMatchObject({ status: "open", retries: 0, reviewRounds: 0 });
+  expect(await readRuntime(tasks, "a", "render.json")).toMatchObject({ ok: false });
+  expect(await readAttempt(tasks, "a")).toMatchObject({ phase: "settled", operation: "render check", reason: "stopped by operator" });
+  expect((await readJournal(tasks, "a")).map((line) => line.event)).not.toContain("rework");
+}, 10_000);
+
+it("a definition change during the render check is never judged: the task parks for a human, no retry spent", async () => {
+  const task = buildTaskFile({ id: "a", status: "open", verify: "render", renderTargets: ["index.html"], criteria: ["C1 page works"], execution: "continuous", complexity: "simple" });
+  await writeFile(join(tasks, "a.md"), serializeTaskFile(task), "utf8");
+  // The browser "runs" for as long as a real one; while it does, the operator
+  // widens the criteria. The gate must re-read the definition after the check
+  // exactly as the acceptance gate does after its command window.
+  vi.mocked(checkRender).mockImplementation(async () => {
+    const current = await readFile(join(tasks, "a.md"), "utf8");
+    await writeFile(join(tasks, "a.md"), current.replace("C1 page works", "C1 page works\n  - C2 a new rule the attempt never ran under"), "utf8");
+    return { ok: true, browser: "fake", at: new Date().toISOString(),
+      views: [{ target: join(work, "index.html"), viewport: "1440x900", ok: true, problems: [], screenshot: "shot.png", measurements: { scrollWidth: 100, clientWidth: 100, textLength: 5, images: 0, brokenImages: 0 } }] };
+  });
+  const store = new TaskStore(tasks);
+  const cfg: WorkerConfig = { tasksDir: tasks, workdir: work, agent: "fixture", contextThreshold: 0.8, retryLimit: 1, lockTtlMs: 5_000, heartbeatMs: 50 };
+  const outcome = runTask(cfg, {
+    store,
+    adapter: { prompt: async (args) => { await markDoneTask(args.text, tasks); return { sessionId: "s", exitCode: 0, text: "done" }; }, contextUsage: async () => 0, contextLimit: async () => 100 },
+  }, await store.get("a"), "w1");
+  expect(await outcome).toBe("blocked");
+  // Nothing was judged on the drifted definition: no record written, no retry
+  // spent, no finish — the attempt settles for a human instead.
+  expect(await readRuntime(tasks, "a", "render.json")).toBeNull();
+  expect(await store.get("a")).toMatchObject({ status: "blocked", retries: 0 });
+  const journal = (await readJournal(tasks, "a")).map((line) => line.event);
+  expect(journal).toContain("definition-drift");
+  expect(journal).not.toContain("acceptance");
+  expect(await readAttempt(tasks, "a")).toMatchObject({ phase: "settled" });
 }, 10_000);

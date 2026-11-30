@@ -35,7 +35,7 @@ import { clearGuardRefusal, recordGuardRefusal } from "./guard-refusals.js";
 import { clearTaskStop, type StopNow, type TaskStopNow } from "./stop.js";
 import {
   DEFAULT_MODEL_KEY, addRefusal, chainKeys, chainOfStage, clearModelWait, coolingRefusals, deferralChains, formatDuration, mergeRefusals, modelCooldownMsOf, modelKey, modelRoundsOf,
-  modelWaitHolds, processRun, readModelWait, refusalReason, servedAnywhere, servedSince, waitConfigOf, writeModelWait, modelWaitHold,
+  modelWaitHolds, processRun, readModelWait, refusalReason, sameChain, servedAnywhere, servedSince, waitConfigOf, writeModelWait, modelWaitHold,
   type ModelRefusal, type ModelWaitRecord, type ModelWaitStage, type RunContext,
 } from "./model-wait.js";
 import { withMutex } from "./mutex.js";
@@ -371,7 +371,7 @@ export async function settleExhausted(
     }
     await withMutex(join(cfg.tasksDir, id, ".mutation.lock"), () => appendJournal(cfg.tasksDir, id, {
       stage: record.stage, event: "model-outage",
-      detail: `rounds ${hold.rounds}/${modelRoundsOf(cfg)} over ${formatDuration(now.getTime() - since)} since ${record.firstRefusedAt}; no task served on the chain; ${said}`,
+      detail: `rounds ${hold.rounds}/${modelRoundsOf(cfg)} over ${formatDuration(now.getTime() - since)} since ${record.firstRefusedAt ?? record.updatedAt}; no task served on the chain; ${said}`,
     }));
     deps.onEvent?.({
       type: "outage", taskId: id,
@@ -425,11 +425,17 @@ async function parkReviewFromRecord(
   cfg: WorkerConfig, deps: WorkerDeps, task: Task, record: ModelWaitRecord, verdict: string,
 ): Promise<"blocked"> {
   const last = record.refusals.at(-1) ?? { model: DEFAULT_MODEL_KEY, reason: "review provider rejected the turn" };
-  await withMutex(join(cfg.tasksDir, task.id, ".mutation.lock"), () => appendJournal(cfg.tasksDir, task.id, {
-    stage: "review", event: "review-pending",
-    detail: `${last.model}: ${last.reason}; worker/acceptance preserved; ${verdict}`,
-  }));
-  await deps.store.setStatus(task.id, "blocked");
+  // The status write joins the journal line under the same mutex its sibling
+  // (`holdForRefusal`) uses: between the two, a `taskctl retry` in another
+  // terminal may reopen the task, and a lock-free setStatus would park it
+  // again over the fresh attempt's counters.
+  await withMutex(join(cfg.tasksDir, task.id, ".mutation.lock"), async () => {
+    await appendJournal(cfg.tasksDir, task.id, {
+      stage: "review", event: "review-pending",
+      detail: `${last.model}: ${last.reason}; worker/acceptance preserved; ${verdict}`,
+    });
+    await deps.store.setStatus(task.id, "blocked");
+  });
   deps.onEvent?.({
     type: "blocked", taskId: task.id,
     detail: "review pending: reviewer providers unavailable; worker and acceptance preserved; retry with --review-only",
@@ -808,11 +814,12 @@ async function stopAttempt(r: Run, label: string, inFlight: boolean): Promise<"s
 }
 
 /** Nothing new is dispatched once a stop was observed: the next step settles the attempt instead. */
-function assertNotStopped(r: Run): void {
-  if (r.deps.stop?.isRequested()) throw new OperatorStoppedError(r.record.operation, false);
+function assertNotStopped(r: Run, label?: string): void {
+  const operation = label ?? r.record.operation;
+  if (r.deps.stop?.isRequested()) throw new OperatorStoppedError(operation, false);
   if (r.taskStop?.isRequested() === true) {
     r.taskStopped = true;
-    throw new OperatorStoppedError(r.record.operation, false);
+    throw new OperatorStoppedError(operation, false);
   }
 }
 async function fail(r: Run): Promise<boolean> {
@@ -1254,11 +1261,17 @@ async function refusedRound(
 ): Promise<"open"> {
   const now = new Date();
   const previous = await readModelWait(r.cfg.tasksDir, r.task.id);
+  const chain = chainOfStage(stage, deferralChains(r.cfg, r.task));
   // Rounds are counted per stage across runs: the persisted record is the
   // anchor, so stopping and restarting the queue does not reset the owner's
   // "three or four tries" (design §6, §18 P3). Only a manual retry clears the
   // record; `runId` names the writer of the latest update and nothing else.
-  const earlier = previous !== null && previous.stage === stage ? previous : null;
+  // The anchor counts only while the chain is the one that refused: a chain
+  // the owner replaced starts a clean count (design §7, P11), exactly as a
+  // chain edit lapses the window itself. A record an older version wrote
+  // without a chain still anchors.
+  const earlier = previous !== null && previous.stage === stage
+    && (previous.chain === undefined || sameChain(previous.chain, chain)) ? previous : null;
   const rounds = (earlier?.rounds ?? 0) + (refused ? 1 : 0);
   // The round's earliest refusal, not the first-tried model's latest one: a wrap can
   // refuse a model twice, and `addRefusal` replaces its entry in place, so the head
@@ -1273,7 +1286,7 @@ async function refusedRound(
     // *declared* chain, not the guard's effective one: the record is compared
     // with what the board declares, and the guard may narrow it differently once
     // a catalogue is back.
-    chain: chainOfStage(stage, deferralChains(r.cfg, r.task)),
+    chain,
     nextAt: refused || earliest === undefined ? new Date(now.getTime() + modelCooldownMsOf(r.cfg)).toISOString() : earliest,
     updatedAt: now.toISOString(),
   };
@@ -1492,7 +1505,9 @@ async function settleRework(r: Run, outcome: TaskOutcome): Promise<void> {
   }
   r.rework = null;
   try {
-    await rm(reworkPathOf(r.cfg.tasksDir, r.task.id), { force: true });
+    // Ownership-held: a lock lost between the verdict and this cleanup must
+    // not delete a rework document a new owner may already be writing.
+    await owned(r, () => rm(reworkPathOf(r.cfg.tasksDir, r.task.id), { force: true }));
   } catch (err) {
     await owned(r, () => appendJournal(r.cfg.tasksDir, r.task.id, {
       stage: "worker", event: "rework-clear-failed", detail: err instanceof Error ? err.message : String(err),
@@ -1607,7 +1622,10 @@ async function loop(r: Run): Promise<"done" | "blocked" | "open" | "awaiting-hum
     if (result.exitCode === 0) {
       // An accepted turn is the run's evidence that this model works, and it ends any deferral.
       r.run.accepted.set(modelKey(model), Date.now());
-      await clearModelWait(r.cfg.tasksDir, r.task.id);
+      // Ownership-held: the deferral record belongs to whoever owns the task
+      // at the moment of the write — a lock lost mid-turn must not clear a
+      // record a new owner's refusal just wrote.
+      await owned(r, () => clearModelWait(r.cfg.tasksDir, r.task.id));
       if (model !== undefined) await clearModelCooldown(r.cfg.tasksDir, model);
     }
     turns++;
@@ -2042,7 +2060,15 @@ async function acceptRender(
     throw err;
   }
   // A stop observed while the check ran: the verdict it returned is not judged.
-  if (r.deps.stop?.isRequested()) throw new OperatorStoppedError("render check", false);
+  // Board-level and task-level alike — the sibling gates (acceptance, review)
+  // check both through this helper, and a render verdict is no exception.
+  assertNotStopped(r, "render check");
+  // The browser ran for as long as a turn: the definition the verdict is about
+  // to be recorded against must still be the one the attempt started under.
+  // The acceptance gate re-runs exactly this check after its command window
+  // (a definition changed mid-gate is never judged under the new rules); the
+  // render gate must not skip it.
+  await requireUnchangedDefinition(r, ["running"], "the task definition changed during the render check; refusing to judge it");
   const evidenceDigest = await attemptDefinition(r);
   await owned(r, () => writeRuntime(r.cfg.tasksDir, id, "render.json", {
     ...check, model, definitionDigest: evidenceDigest, escalated: r.escalated,
@@ -2072,7 +2098,7 @@ async function acceptRender(
   r.rework = { kind: "render", failures };
   // Checked once more at the judgement itself: a stop that landed between the
   // record above and this retry spends nothing.
-  if (r.deps.stop?.isRequested()) throw new OperatorStoppedError("render check", false);
+  assertNotStopped(r, "render check");
   if (await fail(r)) return "blocked";
   return "retry";
 }
@@ -2226,13 +2252,16 @@ async function reviewStage(
       // session: a verdict the `review` seam answered dispatched no turn, and
       // no model served anything for it.
       if (result.reviewerSessionId !== undefined) r.run.accepted.set(modelKey(reviewerModel), Date.now());
-      await clearModelWait(r.cfg.tasksDir, id);
+      // Ownership-held, both of them: a lock lost between the verdict and the
+      // cleanup must not delete a deferral or a parked review a new owner
+      // may already be relying on.
+      await owned(r, () => clearModelWait(r.cfg.tasksDir, id));
       if (reviewerModel !== undefined) await clearModelCooldown(r.cfg.tasksDir, reviewerModel);
       // Checked again here: the pre-review check ran before this turn, and a task
       // file edited while the reviewer was reading would otherwise be completed —
       // or reopened for rework — under a definition the reviewer never saw.
       await requireUnchangedDefinition(r, ["review"], "the task definition changed during the review; refusing to act on the verdict");
-      await rm(join(r.cfg.tasksDir, id, "review-pending.json"), { force: true });
+      await owned(r, () => rm(join(r.cfg.tasksDir, id, "review-pending.json"), { force: true }));
       return await judge(r, result, prevCriteria);
     }
     const said = result.refusalText ?? result.summary ?? "review provider rejected the turn";

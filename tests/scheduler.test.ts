@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { TaskStore } from "../src/task-store.js";
 import { runScheduler, type SchedulerOptions } from "../src/scheduler.js";
 import { MODEL_ROUNDS_DEFAULT, newRunContext, writeModelWait, type ModelWaitRecord } from "../src/model-wait.js";
@@ -9,6 +11,8 @@ import type { runTask, WorkerConfig } from "../src/worker.js";
 import type { AgentAdapter } from "../src/adapters/types.js";
 import { manualStopNow } from "./helpers/stop-fixture.js";
 import type { StopNow, StopSource } from "../src/stop.js";
+
+const exec = promisify(execFile);
 
 let root: string;
 let tasks: string;
@@ -142,6 +146,11 @@ describe("runScheduler", () => {
     await seed("002-b", ["workdir: same"]);
     await runScheduler(config({ parallel: 2 }), { store, adapter: adapter(), acceptance: failGate });
     expect(peak).toBe(1);
+    // Serialized, not starved: both ran their turns. `peak` alone would pass
+    // even if the second task had been dropped or blocked outright.
+    for (const id of ["001-a", "002-b"]) {
+      expect(((await store.get(id)).sessions.length)).toBeGreaterThanOrEqual(1);
+    }
   });
 
   it("skips a task whose dependency is not done", async () => {
@@ -231,12 +240,55 @@ describe("runScheduler", () => {
 
   it("serializes two directories inside one git repository", async () => {
     // Workspace reservation treats a whole git common dir as one resource, so
-    // the scheduler must not start a sibling directory task either.
-    await mkdir(join(cwd, ".git"), { recursive: true });
+    // the scheduler must not start a sibling directory task either. A real
+    // `git init` — the boundary is read by asking git, and an empty `.git`
+    // directory is not a repository.
+    const env = { ...process.env, LC_ALL: "C" };
+    await exec("git", ["init", cwd], { env });
     await seed("001-a", ["workdir: a"]);
     await seed("002-b", ["workdir: b"]);
     await runScheduler(config({ parallel: 2 }), { store, adapter: adapter(), acceptance: failGate });
     expect(peak).toBe(1);
+  });
+
+  it("serializes a parent workdir against its child outside any git repository", async () => {
+    // Without git, the reservation layer owns path *ranges*: a parent covers
+    // its child. The scheduler used to key on a `.git` walk that found nothing
+    // and dispatched both — the child then hit the reservation and came back
+    // hard-blocked as a collision, its attempt never running a single turn.
+    await mkdir(join(cwd, "outer", "inner"), { recursive: true });
+    await seed("001-a", ["workdir: outer"]);
+    await seed("002-b", ["workdir: outer/inner"]);
+    await runScheduler(config({ parallel: 2 }), { store, adapter: adapter(), acceptance: failGate });
+
+    expect(peak).toBe(1);
+    // Serialized, not starved: both tasks ran their turns. The old collision
+    // block ended one of them with zero sessions.
+    for (const id of ["001-a", "002-b"]) {
+      expect(((await store.get(id)).sessions.length)).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  it("serializes two linked worktrees of one repository", async () => {
+    // `git worktree add` gives each checkout a `.git` *file* and one shared
+    // common directory: the reservation owns the range of both. The
+    // scheduler's old `.git` walk keyed each worktree by its own path and
+    // dispatched both — the second was blocked as a collision before any
+    // of its turns ran.
+    const repo = join(cwd, "repo");
+    const worktree = join(cwd, "wt");
+    const env = { ...process.env, GIT_AUTHOR_NAME: "sched", GIT_AUTHOR_EMAIL: "sched@example.invalid", GIT_COMMITTER_NAME: "sched", GIT_COMMITTER_EMAIL: "sched@example.invalid", LC_ALL: "C" };
+    await exec("git", ["init", repo], { env });
+    await exec("git", ["-C", repo, "commit", "--allow-empty", "-m", "init"], { env });
+    await exec("git", ["-C", repo, "worktree", "add", worktree], { env });
+    await seed("001-a", ["workdir: repo"]);
+    await seed("002-b", ["workdir: wt"]);
+    await runScheduler(config({ parallel: 2 }), { store, adapter: adapter(), acceptance: failGate });
+
+    expect(peak).toBe(1);
+    for (const id of ["001-a", "002-b"]) {
+      expect(((await store.get(id)).sessions.length)).toBeGreaterThanOrEqual(1);
+    }
   });
 
   it("never claims draft or awaiting-human tasks", async () => {

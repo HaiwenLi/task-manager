@@ -36,7 +36,7 @@ import { runSelfCheck } from "./self-check.js";
 import { runBatch } from "./batch.js";
 import { judgeRefs, policyOf, renderVerdicts, reviewerModels, workerModels, type ModelVerdict } from "./budget.js";
 import { directModel } from "./models.js";
-import { deferralChains, modelRoundsOf, modelWaitHold, newRunContext, readModelWait } from "./model-wait.js";
+import { chainOfStage, clearModelWait, deferralChains, modelRoundsOf, modelWaitHold, newRunContext, readModelWait, sameChain } from "./model-wait.js";
 import { outageReport, renderOutageReport, statusLineFromNote, stuckLines } from "./stuck.js";
 import { createStopNow, processSignalSource, requestStop, requestTaskStop, type SignalSource, type StopNow, type StopSignal } from "./stop.js";
 import { watchQueue, type WatchEnd, type WatchOptions } from "./watch.js";
@@ -1942,6 +1942,18 @@ async function retryCommand(flags: Map<string, string>, deps: CliDeps, log: (lin
     if (wait?.kind === "window") {
       log(`review-only recovery is held by a model window until ${wait.nextAt}; ask again then`);
       return 1;
+    }
+    // A deferral belongs to the chain that refused. Recovering under a chain
+    // the owner has replaced drops the record now — the same rule run and
+    // watch apply to open tasks (design §7, P11; README「改链即失效」).
+    // Kept, the old window and its rounds would come back the moment the old
+    // chain is restored, and the next refusal on the new chain would inherit
+    // the old count.
+    const record = await readModelWait(tasksDir, id);
+    const chains = deferralChains(cfg, task);
+    if (record?.chain !== undefined && chains !== undefined
+      && !sameChain(record.chain, chainOfStage(record.stage, chains))) {
+      await clearModelWait(tasksDir, id);
     }
     // Every other entry point resolves the task's own workdir before reserving
     // and hashing it. Recovery must too, or a task that declares a workdir is

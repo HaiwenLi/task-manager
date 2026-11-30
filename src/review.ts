@@ -209,6 +209,13 @@ export function parseVerdict(text: string, criteria: string[]): ReviewResult {
     (id) => reported.get(id) ?? { id, pass: false, evidence: "reviewer did not report this criterion" },
   );
   const missing = merged.some((criterion) => criterion.evidence === "reviewer did not report this criterion");
+  // Rule 9 of the review prompt: a passing criterion must carry its evidence —
+  // what the reviewer actually checked. A pass with no evidence is a claim,
+  // not a judgement, and the verdict it carries degrades to unclear instead
+  // of spending a finish on it. A *failed* criterion with no evidence still
+  // names the criterion that failed, which is the rework's instruction either
+  // way, so it keeps its verdict.
+  const unevidencedPass = merged.some((criterion) => criterion.pass && criterion.evidence.trim().length === 0);
   const defects = Array.isArray(parsed.defects)
     ? parsed.defects.filter((defect): defect is string => typeof defect === "string")
     : [];
@@ -221,7 +228,7 @@ export function parseVerdict(text: string, criteria: string[]): ReviewResult {
   const summary = typeof parsed.summary === "string" ? parsed.summary : "";
   const allPassed = merged.every((criterion) => criterion.pass);
 
-  if (missing || verdict === "unclear") {
+  if (missing || unevidencedPass || verdict === "unclear") {
     return { verdict: "unclear", criteria: merged, defects, summary, externalChanges, raw: text };
   }
   if (verdict === "fail" && allPassed) {

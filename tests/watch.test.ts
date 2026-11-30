@@ -140,6 +140,30 @@ describe("watch ownership", () => {
     watcher.close();
   });
 
+  it("a watcher error mid-queue neither crashes the loop nor leaks the board lock", async () => {
+    // The unit above proves the emitter swallows the error. This drives the
+    // same event through the watchers `watchQueue` itself installs and
+    // proves the loop keeps serving tasks and releases the board lock on
+    // the way out — the lock residue the unit test's comment worries about.
+    let errors = 0;
+    const erroringWatchFs: typeof watchFs = (path, listener) => {
+      const watcher = watchDirectory(path, listener) as unknown as { emit(event: string, error: Error): boolean; close(): void };
+      queueMicrotask(() => { errors += 1; watcher.emit("error", new Error("directory removed")); });
+      return watcher;
+    };
+    await seed(task("a"));
+    const running = watchQueue(cfg, deps(), { watchFs: erroringWatchFs, fallbackMs: 1_000, debounceMs: 5 });
+    try {
+      await waitFor(() => turns.length >= 1);
+    } finally {
+      await requestStop();
+      await running;
+    }
+    expect(errors).toBeGreaterThanOrEqual(1);
+    expect(turns).toEqual(["a"]);
+    await expect(readFile(watchLockPath(tasks), "utf8")).rejects.toThrow("ENOENT");
+  });
+
   it("creates, heartbeats, and releases only the same complete generation", async () => {
     const first = await acquireWatchLock(tasks, "watch-one:generation-1", cfg.lockTtlMs);
     expect(first.acquired).toBe(true);

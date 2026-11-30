@@ -22,7 +22,13 @@ export type ModelWaitRecord = {
   stage: ModelWaitStage;
   /** Rounds in which this task itself was refused by every model it tried, per stage, across runs. Only a manual retry clears it. */
   rounds: number;
-  /** When this run's first refusal of this task happened; null while the task itself was never refused. */
+  /**
+   * When the task was first refused at this stage — anchored across runs, not
+   * per-run: stopping and restarting the queue keeps it, so the settle rule
+   * ("did anything serve after the first refusal?") applies as in one process
+   * (README 2026-11-30; design §6). Only a manual retry nulls it. Null while
+   * the task itself was never refused.
+   */
   firstRefusedAt: string | null;
   /** The latest refusal of each model tried or skipped in the last round, in the order first tried. */
   refusals: ModelRefusal[];

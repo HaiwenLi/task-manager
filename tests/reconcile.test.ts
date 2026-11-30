@@ -94,6 +94,21 @@ describe("reconcile", () => {
     expect(findings.verdict).toBe("retry-allowed");
     expect(findings.notes.join(" ")).toContain("done.requested");
   });
+
+  it("agrees with retry on a deferred open task instead of demanding hand reconciliation", async () => {
+    // `taskctl retry` reopens exactly this state (design §6: the deferral is
+    // not a status). The read-only verdict used to say "manual-review" for
+    // it — two commands disagreeing on the same board state, the diagnostic
+    // one the more alarming of the two.
+    await writeTask("open");
+    await writeModelWait(tasksDir, "t1", {
+      runId: "run", stage: "worker", rounds: 3, firstRefusedAt: "2026-11-30T10:00:00.000Z",
+      refusals: [{ model: "q/one", at: "2026-11-30T10:00:00.000Z", reason: "Error: 503", source: "turn" }],
+      chain: ["q/one"], nextAt: "2026-11-30T10:01:00.000Z", updatedAt: "2026-11-30T10:00:00.000Z",
+    });
+    const findings = await reconcileTask(tasksDir, "t1", { registryDir, baseWorkdir: root });
+    expect(findings.verdict).toBe("retry-allowed");
+  });
 });
 
 describe("retry", () => {

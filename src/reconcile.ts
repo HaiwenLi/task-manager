@@ -97,9 +97,14 @@ export async function reconcileTask(
   else if (reservations.length > 0) notes.push(`${reservations.length} workspace reservation(s) still cover ${workspace} (${reservations.map((r) => r.token).join(", ")})`);
 
   let verdict: ReconcileVerdict;
+  // A deferral is not a status (design §6): an open task waiting out a model
+  // window is exactly the case `taskctl retry` reopens — the same precondition
+  // `retryRefusal` applies. The read-only verdict must not send the operator
+  // to a hand-reconciliation for a task the retry command would act on.
+  const deferred = task.status === "open" && await readModelWait(tasksDir, id) !== null;
   if (task.status === "done" || task.status === "review" || task.status === "awaiting-human") {
     verdict = "already-terminal";
-  } else if (task.status !== "blocked") {
+  } else if (task.status !== "blocked" && !deferred) {
     verdict = "manual-review";
   } else if (attempt !== null && !settled) {
     verdict = "manual-review";
