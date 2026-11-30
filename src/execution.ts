@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -245,15 +246,29 @@ export async function stopTree(
     });
   }
 
+  let target = -pid;
   try {
-    process.kill(-pid, "SIGKILL");
+    process.kill(target, "SIGKILL");
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH";
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false;
+    // The child may not own a process group (e.g. spawned without `detached`).
+    // Fall back to signalling the process itself before concluding it is gone.
+    target = pid;
+    try {
+      process.kill(target, "SIGKILL");
+    } catch (inner) {
+      return (inner as NodeJS.ErrnoException).code === "ESRCH";
+    }
   }
   const deadline = Date.now() + budgetMs;
   do {
-    try { process.kill(-pid, 0); } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ESRCH";
+    if (target > 0) {
+      if (!alive(target)) return true;
+    } else {
+      try { process.kill(target, 0); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+        return false;
+      }
     }
     await delay(20);
   } while (Date.now() < deadline);
@@ -334,10 +349,22 @@ export const platformTreeControl: TreeControl = {
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch {
     return false;
   }
+  // On Linux a terminated child waiting to be reaped is a zombie (`Z`) and
+  // still answers `kill(pid, 0)` without error.
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const rparen = stat.lastIndexOf(")");
+      if (rparen !== -1 && stat[rparen + 2] === "Z") return false;
+    } catch {
+      // Process vanished between `kill(pid, 0)` and reading `/proc`.
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Poll every 20 ms until `predicate` holds or `ms` have passed; the last value is the answer. */
