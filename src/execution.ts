@@ -21,8 +21,14 @@ export interface Execution<T> {
 export type TreeControl = {
   /** The live lineal descendants of `root` (root excluded), or `null` when the platform cannot list processes in time. */
   descendants(root: number): Promise<readonly number[] | null>;
-  /** Kill the root and its tree. `true` is the kill utility's own report, nothing more. */
-  killTree(pid: number): Promise<boolean>;
+  /**
+   * Kill the root and its tree. `true` is the kill utility's own report, nothing more.
+   * `rootAlive` is `false` when the caller has already observed the root's own
+   * exit: a dead root frees its number for reuse, so nothing may be signalled
+   * on the pid alone (ADR-0007). The group kill is still wanted — the tree's
+   * other members may outlive their root.
+   */
+  killTree(pid: number, rootAlive?: boolean): Promise<boolean>;
 };
 
 export const TREE_LIST_DEADLINE_MS = 4_500; // the listing; a busy machine needs 3.2-3.5 s for ~1 260 processes
@@ -173,8 +179,11 @@ export function processExecution<T>(
           ? await within(trees.descendants(child.pid), TREE_LIST_DEADLINE_MS, null)
           : null;
         // "Process not found" is not a failure to kill: a client the backend
-        // stop already ended leaves the utility nothing to find.
-        const utilityOk = child.pid !== undefined && (await trees.killTree(child.pid) || exited);
+        // stop already ended leaves the utility nothing to find. The root's
+        // own exit is the one authoritative liveness observation there is
+        // (libuv's waitpid), so it is handed down: a dead root must not be
+        // signalled on a number the kernel may have handed to another process.
+        const utilityOk = child.pid !== undefined && (await trees.killTree(child.pid, !exited) || exited);
         const rootGone = await until(() => exited, TREE_SETTLE_MS);
         const lineageGone = known === null
           ? undefined
@@ -219,12 +228,15 @@ export const spawnTaskkill: KillRunner = (pid, done) => {
  * Both the kill utility and exit confirmation have finite deadlines. The
  * deadline is a parameter rather than a literal because it is also a promise
  * the cancel budget is checked against, and because the utility's cost is the
- * machine's, not ours.
+ * machine's, not ours. `rootAlive` is `false` when the caller has already
+ * observed the root's own exit: the POSIX pid fallback must not fire on a
+ * number the kernel may have reused (ADR-0007).
  */
 export async function stopTree(
   pid: number,
   budgetMs = TREE_KILL_DEADLINE_MS,
   run: KillRunner = spawnTaskkill,
+  rootAlive = true,
 ): Promise<boolean> {
   if (process.platform === "win32") {
     return new Promise<boolean>((resolve) => {
@@ -251,8 +263,14 @@ export async function stopTree(
     process.kill(target, "SIGKILL");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false;
-    // The child may not own a process group (e.g. spawned without `detached`).
-    // Fall back to signalling the process itself before concluding it is gone.
+    // No process group with that pgid: either a child that never owned one
+    // (spawned without `detached`), or a root whose group is gone. The first
+    // is still ours and alive — a live child's pid cannot have been reused —
+    // so it may be signalled directly. The second leaves the number free for
+    // reuse, and a reused pid must cost a false "uncertain", never a wrong
+    // kill (ADR-0007): a root the caller has observed exiting is not
+    // signalled, and the group being gone is the tree gone.
+    if (!rootAlive) return true;
     target = pid;
     try {
       process.kill(target, "SIGKILL");
@@ -335,7 +353,7 @@ async function windowsDescendants(root: number): Promise<readonly number[] | nul
  */
 export const platformTreeControl: TreeControl = {
   descendants: process.platform === "win32" ? windowsDescendants : async () => null,
-  killTree: (pid) => stopTree(pid),
+  killTree: (pid, rootAlive) => stopTree(pid, TREE_KILL_DEADLINE_MS, spawnTaskkill, rootAlive),
 };
 
 /**

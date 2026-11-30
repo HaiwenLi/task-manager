@@ -331,6 +331,30 @@ it("a platform that cannot list processes falls back to the utility's report", a
   await expect(alive.cancel()).resolves.toBe(false);
 });
 
+it("cancel hands the kill utility the root's own liveness, so a dead root is never signalled on its pid alone", async () => {
+  // ADR-0007: the POSIX pid fallback (stopTree signalling the child directly
+  // when the group answers ESRCH) is safe only while the number is certainly
+  // ours — a live child's pid cannot have been reused. The exit event is the
+  // one authoritative observation, so cancel() passes it down; a root already
+  // observed dead must not be signalled on the number alone.
+  const calls: Array<[number, boolean | undefined]> = [];
+  const child = scriptedChild({});
+  const reporting: TreeControl = {
+    descendants: async () => null,
+    killTree: async (pid, rootAlive) => {
+      calls.push([pid, rootAlive]);
+      // The utility's report and the root's death agree: the exit the kill
+      // itself brought about.
+      child.emit("exit", 0, null);
+      child.emit("close", 0);
+      return true;
+    },
+  };
+  const execution = processExecution(child, never, false, undefined, reporting);
+  await expect(execution.cancel()).resolves.toBe(true);
+  expect(calls).toEqual([[4_000_000, true]]);
+});
+
 it("a listing that never answers does not hang the cancel", async () => {
   const hung: TreeControl = { descendants: () => never, killTree: async () => true };
   const execution = processExecution(scriptedChild({ exitAfterMs: 0, closeAfterMs: 0 }), never, false, undefined, hung);
