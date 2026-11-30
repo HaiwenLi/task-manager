@@ -6,7 +6,7 @@
 
 更新方式：每跑完一批真实任务，把新发现的问题加进来、把已经不再需要的划掉。**不做**不等于**忘了**，也不需要为了列表变短而做。
 
-最后更新：2026-11-30（`main@e561d958` 之后第二轮；当日落地 Gemini review 回应：7 项修复带测试钉、3 项证伪、F13 拆分挂账见 §3；§3「README 复核章节同步」划线；§4 reviewerModel 继承描述更正；下一步方向仍为**用真实项目验证**）
+最后更新：2026-11-30（Gemini 二轮（对照 `8a01ce8`）验收一轮全部落地干净；5 条新主张：1 条以加固落地（budget.ts `exactAuthorization` 拒绝未具名默认，带失败测试钉）、其余 4 条证伪为已知边界并进 §4 新类目「模型窗口与预留」；README:554 补手工 retry 的指纹语义、:156 更正为跨执行锚定；下一步方向仍为**用真实项目验证**）
 
 ---
 
@@ -126,6 +126,11 @@
 - 不按记录的 PID 杀进程（PID 复用无法证明归属，ADR-0007）
 - 执行停止未确认（`attempt.phase ≠ settled`）的任务，`retry` 一律拒绝；把 `uncertain` 合法转成 `settled` 的受控流程仍未做
 - `reconcile` 只读，`retry` 只对 `blocked` + attempt 已 settled + 无活跃锁 + 无匹配预留的任务生效
+
+**模型窗口与预留（2026-11-30 Gemini 二轮后判定为已知边界）**
+- 结算启发式只看时间戳、不看模型此刻死活：本任务首次被拒后同链有别的任务成功过 ⇒ 判「问题在本任务自己」（worker.ts:347-349、README:380）。触发条件：同链另一任务在 T2 成功、模型在 T2 之后死掉、本任务 T4 拒绝且轮次已满——此时按本任务自身问题 blocked。`run.accepted` 是单进程内存（model-wait.ts:191-209），跨进程的旧接受对新进程不可见，恰是「钳制 `max(firstRefusedAt, runStartedAt)`」想加的效果——现行代码已等价实现，单进程内该局限同样发生，与跨进程无关
+- 调度器对读不出边界的任务照常并发派发（scheduler.ts:184-187）：预留层**先读 git 再进注册表互斥锁**（workspace.ts:212），坏仓直接抛错、不写任何记录——两个坏仓任务各自报自己的 controller error，不会互相误伤；「被另一任务占用」需要 sibling 的预留成功，即只读 `rev-parse` 在毫秒间自愈，而真实失败模式（git 缺失 / unsafe repo / 损坏 config）都是稳定的。串行化未知边界只会无谓推迟**不同**坏仓的不相交任务
+- 全量 retry 后 `stage: "review"` 的 model-wait 记录保留（reconcile.ts:184-187）：窗口是拒绝对刻 + 一个 `modelCooldownMs`（默认 60s），人工 retry 通常早已过窗；窗口内 retry 的表现是**可见等待并报最近窗口**（scheduler.ts:254-257），不是锁死。逃逸路径：改 **reviewer** 链即失效（该记录按 reviewer 链 prune，model-wait.ts:36-41）、任何接受的 worker 回合直接清记录（worker.ts:1628）、worker 阶段的新拒绝替换它。三重文档化：reconcile.ts:181-183 注释、README:565、一轮 F4 后半
 
 ## 5. 测试套件与真后端侧的已知偶发
 

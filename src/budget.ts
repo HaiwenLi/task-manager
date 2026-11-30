@@ -354,6 +354,12 @@ function closed(refs: readonly string[], reason: string, policy: BudgetPolicy): 
 
 /** Which exact authorization applies, if any; the note a verdict carries when the catalogue could not be read. */
 function exactAuthorization(ref: string, providerID: string, policy: BudgetPolicy): string | undefined {
+  // The unnamed default is never exactly authorized: no owner can point at a
+  // ref the backend never named. Only judgeRefs' catch branch — an adapter
+  // answering malformed data — hands it here, and the readable paths always
+  // refuse this ref through unconfirmedDefault(); the paid blanket must not
+  // be the one thing that flips it.
+  if (ref === BACKEND_DEFAULT) return undefined;
   if (policy.allowedModels?.includes(ref) === true) return "allowedModels 点名";
   if (policy.allowedProviders?.includes(providerID) === true) return "allowedProviders 点名其 provider";
   if (policy.allowPaidModels === true) return "allowPaidModels";

@@ -43,6 +43,17 @@ describe("budget guard", () => {
     expect(classify("kimi/k", catalogue, { allowedModels: ["kimi/k"] }).allowed).toBe(true);
     expect(classify("plan/m", catalogue, { allowedProviders: ["plan"] }).allowed).toBe(true);
   });
+  it("keeps the paid blanket and the provider fence on their own classes", async () => {
+    // README「推荐配置」: `allowedProviders 放行不了按量模型` — naming the paid
+    // model's provider is not an authorization; and the paid blanket is no
+    // fence for a free model whose provider is not listed.
+    expect(await judgeRefs(["zen/p"], { allowPaidModels: true, allowedProviders: ["plan"] }, adapterOf(catalogue), newGuardState(1_000)))
+      .toMatchObject([{ ref: "zen/p", allowed: true }]);
+    expect(await judgeRefs(["zen/p"], { allowedProviders: ["zen"] }, adapterOf(catalogue), newGuardState(1_000)))
+      .toMatchObject([{ ref: "zen/p", allowed: false }]);
+    expect(await judgeRefs(["plan/m"], { allowPaidModels: true, allowedProviders: ["zen"] }, adapterOf(catalogue), newGuardState(1_000)))
+      .toMatchObject([{ ref: "plan/m", allowed: false }]);
+  });
   it("never allows a disabled model", () => {
     expect(classify("plan/m", [disabled], { allowedProviders: ["plan"], allowedModels: ["plan/m"], allowPaidModels: true }).allowed).toBe(false);
     expect(classify("plan/m", [disabled], {}).reason).toBe("后端里已禁用");
@@ -263,6 +274,19 @@ describe("budget guard", () => {
     // A sync throw inside the adapter is a failed read, not a crash.
     const throwing = { ...adapterOf(catalogue), modelCatalog: (() => { throw new Error("boom"); }) as unknown as AgentAdapter["modelCatalog"] };
     expect((await effectiveChain(["plan/m"], {}, throwing, newGuardState(1_000))).excluded[0]!.reason).toBe("模型目录读不到（boom）");
+  });
+
+  it("refuses the unnamed backend default under the paid blanket when an adapter answers garbage", async () => {
+    // The catch branch of judgeRefs is the only path that hands the unnamed
+    // default to exactAuthorization — and only when an adapter resolves
+    // malformed data (a rejecting, timing-out or empty catalogue is settled
+    // inside judge). A named default is classified and refused there; this
+    // ref the readable paths always refuse through unconfirmedDefault().
+    const broken = { ...adapterOf(catalogue, "plan/m"), modelCatalog: async () => ({ no: "list" }) as unknown as CatalogueModel[] };
+    const verdicts = await judgeRefs([], { allowPaidModels: true }, broken, newGuardState(1_000));
+    expect(verdicts).toHaveLength(1);
+    expect(verdicts[0]).toMatchObject({ ref: "(backend default)", allowed: false });
+    expect(verdicts[0].reason).toMatch(/^护栏无法判定（.+）$/);
   });
 
   it("collects the whole chain a role may run on, the task's own model first", () => {
