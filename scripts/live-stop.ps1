@@ -267,6 +267,18 @@ function Find-Processes([string]$Name, [string]$Text) {
   return @(Get-Processes $Name | Where-Object { $null -ne $_.CommandLine -and $_.CommandLine.Contains($Text) })
 }
 
+# 本运行开始时就存在的渲染浏览器不是本运行的证据（2026-11-30：一个 11-28 的渲染僵尸
+# 让行 17 在 r 被领取之前就"看到渲染检查在跑"，stop 落在回合开始后 0.3 秒，三段断言全歪）。
+# 行 17/21 只认基线之外新出现的浏览器；finally 也只收本运行的，基线里的原样留下并点名。
+$baselineRenderPids = @{}
+foreach ($found in @(Find-Processes $browserName "taskctl-render-")) { $baselineRenderPids[$found.ProcessId] = $true }
+if ($baselineRenderPids.Count -gt 0) {
+  Write-Host "注意：$($baselineRenderPids.Count) 个 taskctl-render- 浏览器进程先于本运行存在（早先运行留下的僵尸？），行 17/21 会将它们排除：$($baselineRenderPids.Keys -join ', ')"
+}
+function Find-RunRenderBrowsers() {
+  return @(Find-Processes $browserName "taskctl-render-" | Where-Object { -not $baselineRenderPids.ContainsKey($_.ProcessId) })
+}
+
 # 起一个 watch，并把输出收到自己的日志里；句柄拿不到时结束整棵树再抛出，不留没人管的 watch。
 function Start-Watch([string]$Name, [string]$ExtraArgs) {
   $outFile = Join-Path $root "$Name.out.log"
@@ -562,10 +574,11 @@ server.listen(0, "127.0.0.1", function () {
   Set-Content -Path (Join-Path $tasks "r.md") -Value $rLines -Encoding utf8
 
   # --- 行 17：r 的渲染检查在跑（出现一个带 taskctl 临时 profile 的浏览器进程） ---
+  # 只数本运行新出现的浏览器：先于本运行存在的同类进程（僵尸）不算证据。
   $renderState = @{ detail = "" }
   $rendering = Wait-Until $workBoundSeconds {
-    $found = @(Find-Processes $browserName "taskctl-render-")
-    $renderState.detail = "命令行含 taskctl-render- 的 ${browserName}：$($found.Count) 个"
+    $found = @(Find-RunRenderBrowsers)
+    $renderState.detail = "命令行含 taskctl-render- 且非基线的 ${browserName}：$($found.Count) 个"
     return $found.Count -gt 0
   } 1000
   Add-Check "row 17: r's render check is running (browser with a taskctl profile)" $rendering $renderState.detail
@@ -593,11 +606,11 @@ server.listen(0, "127.0.0.1", function () {
   $screenshots = @(Get-ChildItem -Path $evidenceDir -Filter *.png -File -ErrorAction SilentlyContinue)
   Add-Check "row 20: no render verdict or screenshot evidence was written" ((-not (Test-Path $renderJson)) -and ($screenshots.Count -eq 0)) "render.json: $(Test-Path $renderJson)；evidence png: $($screenshots.Count) 个"
 
-  # --- 行 21：被取消的渲染检查没有留下浏览器进程（取消经进程树确认） ---
+  # --- 行 21：被取消的渲染检查没有留下浏览器进程（取消经进程树确认；基线里的僵尸不算本运行的遗留） ---
   $browserTail = @{ detail = "" }
   $noBrowser = Wait-Until 20 {
-    $found = @(Find-Processes $browserName "taskctl-render-")
-    $browserTail.detail = "命令行含 taskctl-render- 的 ${browserName}：$($found.Count) 个"
+    $found = @(Find-RunRenderBrowsers)
+    $browserTail.detail = "命令行含 taskctl-render- 且非基线的 ${browserName}：$($found.Count) 个"
     return $found.Count -eq 0
   } 1000
   Add-Check "row 21: no browser process of the cut render check is left" $noBrowser $browserTail.detail
@@ -617,9 +630,10 @@ server.listen(0, "127.0.0.1", function () {
       Stop-Process -Id $found.ProcessId -Force -ErrorAction SilentlyContinue
     }
   }
-  # 挂起服务器是我们起的；带 taskctl 临时 profile 的浏览器是渲染检查起的。都不许留下。
+  # 挂起服务器是我们起的；带 taskctl 临时 profile 的浏览器是渲染检查起的。都不许留下——
+  # 但基线里先于本运行存在的浏览器不是我们的，原样留下（可能是别的并发运行在用的）。
   if ($null -ne $hangServer -and -not $hangServer.HasExited) { Stop-ProcessTree $hangServer.Id }
-  foreach ($found in @(Find-Processes $browserName "taskctl-render-")) {
+  foreach ($found in @(Find-RunRenderBrowsers)) {
     Stop-Process -Id $found.ProcessId -Force -ErrorAction SilentlyContinue
   }
 }

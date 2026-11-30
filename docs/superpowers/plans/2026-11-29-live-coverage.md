@@ -24,16 +24,16 @@
 | **P3** | 轮次锚定在持久记录上，重启接着数 | `tests/model-rounds.test.ts:211`、`:345` | ✅ `live-phase2.ps1` 离线段（探针模型两次 `run --batch`，`model-wait.json` rounds 递增） | |
 | **P4** | 回合在别处被接受、但不在本任务链上 → 保持推迟、run 继续 | `tests/model-rounds.test.ts:325` | ❌ | 💸 需要 B 任务在另一个模型上成功；或在 P3 的假模型场景里让第二个任务跑真模型 |
 | **P5** | 有效派发链：被拒条目剔除并显示，绝不派发；精确授权在目录读不到时仍有效 | `tests/budget.test.ts`、`tests/budget-guard.test.ts` | ✅ `smoke.ps1` / `live-phase2.ps1` 离线段 `models` | |
-| **P6** | 链走到哪一步只在 attempt 内存里，不再有 `models.json` | `tests/model-fallback.test.ts:328` 起 | 🟡 `smoke.ps1` `-Live` 末尾断言 | 🆓 |
+| **P6** | 链走到哪一步只在 attempt 内存里，不再有 `models.json` | `tests/model-fallback.test.ts:328` 起 | ✅ `smoke.ps1 -Live` 实跑通过（2026-11-30，SMOKE PASS） | |
 | **P7** | 配额拒绝就是拒绝，没有配额分支 | `tests/model-chain.test.ts:151` | ❌ | 💸 需要一次真实的配额拒绝（会耗到额度耗尽），不建议主动制造 |
 | **P8** | 护栏拒绝只有一份记录；watch 从记录时间冷却 | `tests/guard-refusals.test.ts`、`tests/budget-guard.test.ts:645` 起（watch 从记录冷却） | ✅ `live-phase2.ps1` 离线段 | 🆓 未授权模型 `run` 写记录 → 短时 `watch` 无 `claimed` |
 | **P9** | 只派发推迟的一轮不算 pass 进展 | `tests/outage.test.ts:162` | ✅ `live-phase2.ps1` 离线段（探针 `run` 写出 `model-deferred`，无 `stopped at the pass budget`，退出 0） | 强证据仍在单测（`maxPasses: 1` 下推迟轮不耗预算）；Live 断言的是真实 adapter 推迟后调度没有走到预算停句 |
 | **P10** | `run --batch` 因推迟停下 → 退出 4 | `tests/outage.test.ts:590` | ✅ `live-phase2.ps1` 离线段（探针模型 `taskctl-probe/nonexistent-model-xyz` 触发 deferral，非预写窗口） | 🆓 预写 `model-wait.json` **不会**得到退出 4（批次校验先退出 1）；真证据要靠执行中写入 deferral |
 | **P11** | 改链清掉旧推迟窗口，立即重派 | `tests/batch.test.ts:126`、`tests/outage.test.ts:215` | ✅ `live-phase2.ps1` 离线段（探针模型 + 旧链 `model-wait`，断言 `claimed`） | |
-| **P12** | `stop --now --task <id>` 只停那一个 attempt | `tests/stop-cli.test.ts:135`、`:157` | 🟡 `live-stop.ps1 -Live` 行 12a–12f 已就位（task 级 stop 切断 b 的验收门：attempt 结算 stopped by operator、b 回 open retries 0、watch 仍活、task 级请求文件被清、优雅停收尾）；待额度授权实跑 | 💸 需要那个任务真的在跑 |
-| **P13** | Windows 订阅 `SIGBREAK`（Ctrl-Break，149） | `tests/stop.test.ts:172`（`processSignalSource`） | ❌ | 🖐 需要控制台里真的按 Ctrl-Break（脚本无法合成），列为手工步骤 |
-| **P14** | 渲染检查可取消，取消要确认进程树 | `tests/render-execution.test.ts`、`tests/lanes.test.ts` | 🟡 `live-stop.ps1 -Live` 行 17–21 已就位（本地挂起服务器让 window load 永不触发；stop 切断渲染检查后断言：无 `render.json`、无截图证据、无 `taskctl-render-` profile 的浏览器进程）；待额度授权实跑 | 💸 需要 Chrome/Edge + 一次真实回合 |
-| **P15** | 结论单通道：`rework.md` 只留状态行，理由不再进提示词 | `tests/rework.test.ts` | 🟡 `smoke.ps1` `-Live` 末尾断言判据不泄漏 | 🆓 |
+| **P12** | `stop --now --task <id>` 只停那一个 attempt | `tests/stop-cli.test.ts:135`、`:157` | ✅ `live-stop.ps1 -Live` 行 12a–12f 实跑通过（2026-11-30，28/28）：task 级 stop 切断 b 的验收门，attempt 结算 stopped by operator、b 回 open retries 0、watch 仍活、task 级请求文件被清、优雅停收尾 | |
+| **P13** | Windows 订阅 `SIGBREAK`（Ctrl-Break，149） | `tests/stop.test.ts:172`（`processSignalSource`） | ❌ | 🖐 需要控制台里真的按 Ctrl-Break（脚本无法合成）；手工步骤清单已写好（见下节），待有空按一次 |
+| **P14** | 渲染检查可取消，取消要确认进程树 | `tests/render-execution.test.ts`、`tests/lanes.test.ts` | ✅ `live-stop.ps1 -Live` 行 17–21 实跑通过（2026-11-30，28/28）：挂起服务器让 window load 永不触发，stop 落在渲染中途 → `stopped render check; cancellation confirmed`、r 回 open、无 `render.json`/截图、浏览器进程树清零。注：首跑曾撞上 11-28 残留的渲染僵尸浏览器导致 stop 误落在回合开始后 0.3s（取消诚实报无法确认）；行 17/21 已加基线 PID 排除 | |
+| **P15** | 结论单通道：`rework.md` 只留状态行，理由不再进提示词 | `tests/rework.test.ts` | ✅ `smoke.ps1 -Live` 实跑通过（2026-11-30，SMOKE PASS）：判据不泄漏进提示词 | |
 | **P16** | 没有终端时只有 `complex` 能免签字；来源记 `terminal`/`flag`/`script` | `tests/lane-declared.test.ts`、`tests/cli-add.test.ts` | ✅ `live-phase2.ps1` 离线段（`--quick` 被拒且无 `classification.json`；`askLane` 注入记 `source=script`） | `--quick` 拒写路径不落盘；`script` 只在注入 seam 上可观测 |
 | **P17** | `taskctl lanes` 已移除，例子只写日志 | `tests/lane-examples.test.ts:147`（`unknown command "lanes"`） | ✅ `live-phase2.ps1` 离线段 | 
 | **P18** | split 子任务继承父车道，每个子任务记一条例子 | `tests/split-plan.test.ts`、`tests/split-flow.test.ts` | ❌ | 💸 需要 planner 会话（真模型）；或在 P16 的假模型场景下让 planner 失败并断言拒绝原因 |
@@ -41,10 +41,31 @@
 
 ## 结论
 
-- **仍缺真实后端证据**：P4、P7、P12、P13、P14、P18（及 P6/P15 需 `-Live` smoke 成功跑）。
-- **脚本已补（离线段 / smoke `-Live`）**：P2、P3、P5、P8、P9、P10、P11、P16、P17；P6/P15 在 `smoke.ps1 -Live`；P12/P14 在 `live-stop.ps1 -Live`（行 12a–12f / 17–21，共 28 项断言，待额度实跑）。
-- **必须花额度**：P4、P7、P12、P14、P18。P3/P9/P11 已用探针模型在离线段覆盖。
-- **只能手工**：P13（真实 Ctrl-Break）。
+- **仍缺真实后端证据**：P4、P7、P13、P18。
+- **脚本已补（离线段）**：P2、P3、P5、P8、P9、P10、P11、P16、P17。
+- **已实跑 ✅**：P6、P15（`smoke.ps1 -Live`，2026-11-30 SMOKE PASS）；P12、P14（`live-stop.ps1 -Live` 行 12a–12f / 17–21，共 28 项断言，2026-11-30 全绿）。
+- **必须花额度**：P4、P7、P18（P12/P14 已覆盖）。P3/P9/P11 已用探针模型在离线段覆盖。
+- **只能手工**：P13（真实 Ctrl-Break），步骤见下节。
+
+## P13 手工步骤（真实 Ctrl-Break，脚本无法合成）
+
+依据：`processSignalSource` 在 Windows 订阅 `SIGINT`/`SIGTERM`/`SIGBREAK`（src/stop.ts:124）；信号立即算一次中断且**不写任何请求文件**（stop.ts:141）；`SIGBREAK` 的退出码是 **149**，被中断 attempt 无法确认时 **1** 优先（src/cli.ts:270-271）。
+
+前置：一个**独立控制台窗口**（conhost / Windows Terminal；IDE 内嵌终端可能吃掉 Ctrl-Break）+ 一个临时项目（准备段与 `live-stop.ps1` 相同：`taskctl.json`、`tasks/`、`work/`）。
+
+**A. 空闲看板（🆓 不花额度）**
+1. 板上没有 open 任务（全部 done 或空板），`taskctl watch --config taskctl.json` 空转。
+2. 按 Ctrl-Break。
+3. 预期：watch 退出；`echo $LASTEXITCODE` = **149**；`.taskctl\` 下**没有** `stop-now.requested`（信号不留文件）；输出没有 `need reconciliation`。
+
+**B. 回合进行中（💸 一个真实回合）**
+1. 放一个长跑任务（同 live-stop 的 a：让模型执行 `node -e "setTimeout(()=>{},30000)"`），起 watch。
+2. 等回合在跑（`attempt.json` 出现 `phase=active, operation=agent turn`，或看到那个 node.exe）。
+3. 在 watch 的控制台按 Ctrl-Break。
+4. 预期与 `stop --now` 完全一致：attempt 结算 `stopped by operator`（无法确认则 `uncertain`→blocked→退出 1）；watch 退出 **149**；任务回 open retries 0；无残留进程。
+5. 对照：同场景按 Ctrl-C（SIGINT）应得退出 **130**。
+
+通过标准：A 的 3 与 B 的 4 全部符合预期。任何一条不符，按 bug 报（CONTRIBUTING §5）。
 
 ## 建议的脚本改动（按性价比）
 
