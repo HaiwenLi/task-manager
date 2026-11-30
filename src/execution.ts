@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -20,8 +21,14 @@ export interface Execution<T> {
 export type TreeControl = {
   /** The live lineal descendants of `root` (root excluded), or `null` when the platform cannot list processes in time. */
   descendants(root: number): Promise<readonly number[] | null>;
-  /** Kill the root and its tree. `true` is the kill utility's own report, nothing more. */
-  killTree(pid: number): Promise<boolean>;
+  /**
+   * Kill the root and its tree. `true` is the kill utility's own report, nothing more.
+   * `rootAlive` is `false` when the caller has already observed the root's own
+   * exit: a dead root frees its number for reuse, so nothing may be signalled
+   * on the pid alone (ADR-0007). The group kill is still wanted — the tree's
+   * other members may outlive their root.
+   */
+  killTree(pid: number, rootAlive?: boolean): Promise<boolean>;
 };
 
 export const TREE_LIST_DEADLINE_MS = 4_500; // the listing; a busy machine needs 3.2-3.5 s for ~1 260 processes
@@ -172,8 +179,11 @@ export function processExecution<T>(
           ? await within(trees.descendants(child.pid), TREE_LIST_DEADLINE_MS, null)
           : null;
         // "Process not found" is not a failure to kill: a client the backend
-        // stop already ended leaves the utility nothing to find.
-        const utilityOk = child.pid !== undefined && (await trees.killTree(child.pid) || exited);
+        // stop already ended leaves the utility nothing to find. The root's
+        // own exit is the one authoritative liveness observation there is
+        // (libuv's waitpid), so it is handed down: a dead root must not be
+        // signalled on a number the kernel may have handed to another process.
+        const utilityOk = child.pid !== undefined && (await trees.killTree(child.pid, !exited) || exited);
         const rootGone = await until(() => exited, TREE_SETTLE_MS);
         const lineageGone = known === null
           ? undefined
@@ -218,12 +228,15 @@ export const spawnTaskkill: KillRunner = (pid, done) => {
  * Both the kill utility and exit confirmation have finite deadlines. The
  * deadline is a parameter rather than a literal because it is also a promise
  * the cancel budget is checked against, and because the utility's cost is the
- * machine's, not ours.
+ * machine's, not ours. `rootAlive` is `false` when the caller has already
+ * observed the root's own exit: the POSIX pid fallback must not fire on a
+ * number the kernel may have reused (ADR-0007).
  */
 export async function stopTree(
   pid: number,
   budgetMs = TREE_KILL_DEADLINE_MS,
   run: KillRunner = spawnTaskkill,
+  rootAlive = true,
 ): Promise<boolean> {
   if (process.platform === "win32") {
     return new Promise<boolean>((resolve) => {
@@ -245,15 +258,35 @@ export async function stopTree(
     });
   }
 
+  let target = -pid;
   try {
-    process.kill(-pid, "SIGKILL");
+    process.kill(target, "SIGKILL");
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH";
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false;
+    // No process group with that pgid: either a child that never owned one
+    // (spawned without `detached`), or a root whose group is gone. The first
+    // is still ours and alive — a live child's pid cannot have been reused —
+    // so it may be signalled directly. The second leaves the number free for
+    // reuse, and a reused pid must cost a false "uncertain", never a wrong
+    // kill (ADR-0007): a root the caller has observed exiting is not
+    // signalled, and the group being gone is the tree gone.
+    if (!rootAlive) return true;
+    target = pid;
+    try {
+      process.kill(target, "SIGKILL");
+    } catch (inner) {
+      return (inner as NodeJS.ErrnoException).code === "ESRCH";
+    }
   }
   const deadline = Date.now() + budgetMs;
   do {
-    try { process.kill(-pid, 0); } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ESRCH";
+    if (target > 0) {
+      if (!alive(target)) return true;
+    } else {
+      try { process.kill(target, 0); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+        return false;
+      }
     }
     await delay(20);
   } while (Date.now() < deadline);
@@ -320,7 +353,7 @@ async function windowsDescendants(root: number): Promise<readonly number[] | nul
  */
 export const platformTreeControl: TreeControl = {
   descendants: process.platform === "win32" ? windowsDescendants : async () => null,
-  killTree: (pid) => stopTree(pid),
+  killTree: (pid, rootAlive) => stopTree(pid, TREE_KILL_DEADLINE_MS, spawnTaskkill, rootAlive),
 };
 
 /**
@@ -334,10 +367,22 @@ export const platformTreeControl: TreeControl = {
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch {
     return false;
   }
+  // On Linux a terminated child waiting to be reaped is a zombie (`Z`) and
+  // still answers `kill(pid, 0)` without error.
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const rparen = stat.lastIndexOf(")");
+      if (rparen !== -1 && stat[rparen + 2] === "Z") return false;
+    } catch {
+      // Process vanished between `kill(pid, 0)` and reading `/proc`.
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Poll every 20 ms until `predicate` holds or `ms` have passed; the last value is the answer. */

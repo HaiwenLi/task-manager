@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,6 +55,25 @@ function scriptedChild(timing: { exitAfterMs?: number; closeAfterMs?: number }):
   if (timing.closeAfterMs !== undefined) setTimeout(() => child.emit("close", 1), timing.closeAfterMs);
   return child;
 }
+function expectDead(pid: number): void {
+  let alive = true;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    alive = false;
+  }
+  if (alive && process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const rparen = stat.lastIndexOf(")");
+      if (rparen !== -1 && stat[rparen + 2] === "Z") alive = false;
+    } catch {
+      alive = false;
+    }
+  }
+  expect(alive).toBe(false);
+}
+
 const never = new Promise<never>(() => {});
 const noTree: TreeControl = { descendants: async () => [], killTree: async () => true };
 
@@ -74,7 +94,7 @@ it("acceptance cancellation stops descendants and settles within a bound", async
     await expect(execution.cancel()).resolves.toBe(true);
     // a real cancel now lists the process table first (PowerShell) before it kills
     expect(Date.now() - started).toBeLessThan(CANCEL_BUDGET_MS);
-    expect(() => process.kill(pid, 0)).toThrow();
+    expectDead(pid);
     await expect(execution.result).resolves.toMatchObject({ passed: false });
     expect(execution.inspect().state).toBe("exited");
   } finally { await execution.cancel(); }
@@ -96,7 +116,7 @@ it("OpenCode cancellation kills the local tree; an unacknowledged backend leaves
     expect(execution.inspect()).toMatchObject({ state: "running", pid: expect.any(Number) });
     const pid = await descendant();
     await expect(execution.cancel()).resolves.toBe(false);
-    expect(() => process.kill(pid, 0)).toThrow();
+    expectDead(pid);
     expect(execution.inspect().state).toBe("uncertain");
     expect((await execution.result).exitCode).not.toBe(0);
     await expect(execution.cancel()).resolves.toBe(false);
@@ -279,7 +299,7 @@ it("the kill utility's report is not needed once the tree is known to be gone", 
     await expect(execution.cancel()).resolves.toBe(true);
     expect(calls).toEqual(["list", "kill"]);
     expect(execution.inspect().state).toBe("exited");
-    for (const pid of known) expect(() => process.kill(pid, 0)).toThrow();
+    for (const pid of known) expectDead(pid);
   } finally {
     // When the fixture never recorded the tree, `known` stays empty and the
     // `killTree` above ends only the root: the real tree is ended first, then
@@ -309,6 +329,30 @@ it("a platform that cannot list processes falls back to the utility's report", a
   await expect(gone.cancel()).resolves.toBe(true);
   const alive = processExecution(scriptedChild({ exitAfterMs: 0, closeAfterMs: 0 }), never, false, undefined, { ...cannotList, killTree: async () => false });
   await expect(alive.cancel()).resolves.toBe(false);
+});
+
+it("cancel hands the kill utility the root's own liveness, so a dead root is never signalled on its pid alone", async () => {
+  // ADR-0007: the POSIX pid fallback (stopTree signalling the child directly
+  // when the group answers ESRCH) is safe only while the number is certainly
+  // ours — a live child's pid cannot have been reused. The exit event is the
+  // one authoritative observation, so cancel() passes it down; a root already
+  // observed dead must not be signalled on the number alone.
+  const calls: Array<[number, boolean | undefined]> = [];
+  const child = scriptedChild({});
+  const reporting: TreeControl = {
+    descendants: async () => null,
+    killTree: async (pid, rootAlive) => {
+      calls.push([pid, rootAlive]);
+      // The utility's report and the root's death agree: the exit the kill
+      // itself brought about.
+      child.emit("exit", 0, null);
+      child.emit("close", 0);
+      return true;
+    },
+  };
+  const execution = processExecution(child, never, false, undefined, reporting);
+  await expect(execution.cancel()).resolves.toBe(true);
+  expect(calls).toEqual([[4_000_000, true]]);
 });
 
 it("a listing that never answers does not hang the cancel", async () => {
