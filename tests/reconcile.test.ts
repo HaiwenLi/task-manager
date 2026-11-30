@@ -83,6 +83,17 @@ describe("reconcile", () => {
     expect(findings.workspace).toBeNull();
     expect(findings.verdict).toBe("manual-review");
   });
+
+  it("names a done.requested no live attempt will consume", async () => {
+    await writeTask("blocked");
+    await writeAttempt("settled");
+    // An orphaned backend session finished after the stop and wrote its
+    // completion request into the already-blocked task's directory.
+    await writeFile(join(tasksDir, "t1", "done.requested"), new Date().toISOString(), "utf8");
+    const findings = await reconcileTask(tasksDir, "t1", { registryDir });
+    expect(findings.verdict).toBe("retry-allowed");
+    expect(findings.notes.join(" ")).toContain("done.requested");
+  });
 });
 
 describe("retry", () => {
@@ -201,6 +212,24 @@ describe("retry", () => {
     expect(await readdir(tasksDir)).toEqual(["t1.md"]);
     const outcome = await retryTask(tasksDir, "t1", { registryDir, baseWorkdir: root });
     expect(outcome.ok).toBe(true);
+  });
+
+  it("archives an orphaned done.requested with the dead attempt's evidence", async () => {
+    await writeTask("blocked");
+    await writeAttempt("settled");
+    // Written by a backend session that outlived its controller; the reopened
+    // attempt must never read it as a completion request of its own.
+    await writeFile(join(tasksDir, "t1", "done.requested"), new Date().toISOString(), "utf8");
+
+    const outcome = await retryTask(tasksDir, "t1", {
+      registryDir,
+      now: new Date("2026-11-30T08:00:00.000Z"),
+    });
+    expect(outcome.ok).toBe(true);
+
+    const archived = await readdir(join(tasksDir, "t1", "archive", "2026-11-30T08-00-00-000Z"));
+    expect(archived).toContain("done.requested");
+    expect(await readdir(join(tasksDir, "t1"))).not.toContain("done.requested");
   });
 
   it("resolves the owned path from the task's own workdir", async () => {

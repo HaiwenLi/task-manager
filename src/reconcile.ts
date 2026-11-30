@@ -78,6 +78,14 @@ export async function reconcileTask(
   const notes: string[] = [];
   if (attempt === null) notes.push("no attempt.json: reopening only has to flip the status");
   if (attempt !== null && !settled) notes.push(`attempt phase is ${attempt.phase} (${attempt.operation}); it is not settled`);
+  // A marker no live attempt will ever consume: written by a backend session
+  // that outlived its controller (the stop landed before the CLI's first
+  // output line, so the interrupt had no session to reach). Left in place it
+  // would fire acceptance off the next attempt's first clean turn, judging
+  // work no attempt window covered. Retry archives it with the dead attempt.
+  if (task.status !== "done" && (await store.readDoneMarker(id))) {
+    notes.push("done.requested is present from an attempt that never consumed it; retry archives it with that attempt's evidence");
+  }
   if (live) notes.push("a live task lock is still held");
   if (settled && pidAlive) {
     notes.push(`recorded pid ${attempt!.pid} is alive but the attempt is settled: treat it as PID reuse and do not kill it`);
@@ -121,9 +129,12 @@ export type RetryOutcome = { ok: true; archive: string } | { ok: false; reason: 
  * Files belonging to one attempt; archiving them clears the evidence trail for
  * a rerun. The model chain's walk is not here because it is not written down at
  * all (design §6.1): it is the attempt's memory, and a new attempt starts every
- * role at the head.
+ * role at the head. `done.requested` is included because it is one attempt's
+ * completion request: a marker the dead attempt never consumed (an orphaned
+ * backend session finishing after the stop) must not trigger acceptance under
+ * the reopened attempt.
  */
-const ATTEMPT_EVIDENCE = ["attempt.json", "acceptance.json", "review.json", "review-pending.json"] as const;
+const ATTEMPT_EVIDENCE = ["attempt.json", "acceptance.json", "review.json", "review-pending.json", "done.requested"] as const;
 
 /**
  * Reopen a blocked task whose previous attempt is settled and unreferenced.
